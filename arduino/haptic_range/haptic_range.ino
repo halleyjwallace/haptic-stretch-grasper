@@ -1,75 +1,84 @@
 /*
-  haptic_range.ino  -  FSR force RANGES -> specific servo angles
-  Each sensor is scaled 0..100 % between REST and MAX (no exact newtons needed).
-  If one or both FSRs fall inside a force band, the servo goes to that band's angle.
+  haptic_range.ino  -  skin-stretch haptics driven by real FSR / flex sensor data
+
+  Based on the QuadStretcher stretch law (Kim et al., CHI 2024, StretcherManager.AllTactorStretch):
+      magnitude = clamp((x - min) / (max - min), 0, 1)        <- their GripMagnitude()
+      servo deg = 90 + gain * magnitude * 70,  clamped 20..160  <- their AllTactorStretch()
+  In QuadStretcher, x comes from VR hand tracking (always clean). Here x comes from FSRs / a
+  flex sensor, so we add what real hardware needs: rest/max calibration per session, an
+  oversampled + smoothed reading, a deadband at rest, and a slew limit so noise cannot make
+  the tactor jitter.
 
   WIRING (Uno R3)
-    Flex  : 5V -> flex -> A1 , 22k A1 -> GND   (logged only)
     FSR 1 : 5V -> FSR  -> A0 , 22k A0 -> GND
     FSR 2 : 5V -> FSR  -> A2 , 22k A2 -> GND
-    Servo : yellow -> D5, red -> 5V, brown/black -> GND
-    Board LED (D13) is on whenever a band is active.
+    Flex  : 5V -> flex -> A1 , 22k A1 -> GND
+    Servo : yellow -> D5, red -> 5V, brown -> GND       (board LED D13 = stretching)
 
-  QUICK START  (Serial Monitor 115200, "Newline")
-    rest   grasper open, hands off             -> 0 %
-    max    then squeeze HARD 2-3 times in 4 s   -> 100 %
-    Default bands (force %  -> servo angle; below band 1 = 90 deg neutral/off):
-       band 1:  10 -  35 %  -> 110 deg
-       band 2:  35 -  65 %  -> 130 deg
-       band 3:  65 - 100 %  -> 160 deg
+  MODES
+    mode prop    continuous stretch, like QuadStretcher (default)
+    mode bands   force ranges -> fixed angles:  band N LO HI DEG  /  band N off
 
-  COMMANDS
-    band 2 35 65 130     set band 2 = 35..65 %  -> 130 deg   (up to 5 bands, 20..160 deg)
-    band 2 off           remove band 2
-    need any             band chosen by the STRONGER FSR  (one OR both in range)  [default]
-    need both            band chosen by the WEAKER FSR    (BOTH must be in range)
-    need 1 | need 2      use only FSR 1 or FSR 2
-    rest | max | show | cfg | stream | reset | help
-    Settings are saved on the board (EEPROM).
+  COMMANDS  (115200 baud, newline)
+    rest | max                 calibrate: hands off  /  squeeze hard 2-3x in 4 s
+    src force | src bend       input: FSR force (default) or flex bend
+    need any|both|1|2          any = stronger FSR, both = weaker FSR, or a single FSR
+    gain 1.0                   -1..1 : direction and size of stretch (1 -> 90..160, -1 -> 90..20)
+    dead 5                     % ignored at rest (stops noise twitching the tactor)
+    smooth 0.3                 0..1 : lower = smoother but slower
+    t1p120 | t0p090 | t0p200   QuadStretcher manual commands (manual mode); t0p200 = relax
+    auto                       leave manual mode
+    show | cfg | stream | reset
 
-  DATA LINE (20 Hz):  ms,bend%,fsr1%,fsr2%,used%,band,angle
+  DATA (25 Hz):  ms,bend%,fsr1%,fsr2%,used%,band,angle
 */
 
 #include <Servo.h>
 #include <EEPROM.h>
 
 const uint8_t PIN_FLEX = A1, PIN_FSR1 = A0, PIN_FSR2 = A2, PIN_SERVO = 5, PIN_LED = 13;
-const int NEUTRAL = 90;
+const int NEUTRAL = 90, DEG_RANGE = 70;          // QuadStretcher: 90 +/- 70
 const uint8_t NB = 5;
-const float HYST = 3.0;           // % margin before leaving a band (stops flicker at edges)
-const uint16_t MAGIC = 0x4A53;    // changed -> old settings are replaced by the new defaults
+const float HYST = 3.0;                           // % margin before leaving a band
+const float SLEW = 6.0;                           // max servo change per 20 ms step (300 deg/s)
+const uint16_t MAGIC = 0x4A54;
 
 struct Settings {
   uint16_t magic;
-  float rest[3], maxv[3];         // flex, fsr1, fsr2 (raw ADC)
-  float lo[NB], hi[NB];           // band limits, %
-  uint8_t ang[NB];                // band angle, 0 = band unused
-  uint8_t need;                   // 0 any, 1 both, 2 fsr1, 3 fsr2
+  float rest[3], maxv[3];                         // flex, fsr1, fsr2 raw ADC
+  float lo[NB], hi[NB];
+  uint8_t ang[NB];
+  uint8_t need;                                   // 0 any, 1 both, 2 fsr1, 3 fsr2
+  uint8_t mode;                                   // 0 prop, 1 bands
+  uint8_t src;                                    // 0 force, 1 bend
+  float gain, dead, smooth;
 };
 Settings S;
 
 Servo servo;
-bool streaming = true;
+bool streaming = true, manual = false;
+float angleF = NEUTRAL;                           // smoothed command
 int angle = NEUTRAL;
-int8_t band = -1;                 // active band index, -1 = none
+int8_t band = -1;
 float filt[3];
 
-// ------------------------------------------------------------------ helpers
+// ------------------------------------------------------------------ sensing
 float readAvg(uint8_t pin) {
-  analogRead(pin);
+  analogRead(pin);                                // settle the ADC after switching channel
   long s = 0;
-  for (uint8_t i = 0; i < 8; i++) s += analogRead(pin);
-  return s / 8.0;
+  for (uint8_t i = 0; i < 16; i++) s += analogRead(pin);
+  return s / 16.0;
 }
 void readAll(float v[3]) { v[0] = readAvg(PIN_FLEX); v[1] = readAvg(PIN_FSR1); v[2] = readAvg(PIN_FSR2); }
 
 bool calibrated(uint8_t i) { return fabs(S.maxv[i] - S.rest[i]) >= 3; }
 
-float pct(uint8_t i, float raw) {
+float pct(uint8_t i, float raw) {                 // QuadStretcher GripMagnitude(), in %
   if (!calibrated(i)) return 0;
   return constrain((raw - S.rest[i]) / (S.maxv[i] - S.rest[i]) * 100.0, 0.0, 100.0);
 }
 
+// ------------------------------------------------------------------ settings
 void defaults() {
   S.magic = MAGIC;
   for (uint8_t i = 0; i < 3; i++) { S.rest[i] = 0; S.maxv[i] = 0; }
@@ -77,60 +86,56 @@ void defaults() {
   S.lo[0] = 10; S.hi[0] = 35;  S.ang[0] = 110;
   S.lo[1] = 35; S.hi[1] = 65;  S.ang[1] = 130;
   S.lo[2] = 65; S.hi[2] = 100; S.ang[2] = 160;
-  S.need = 0;
+  S.need = 0; S.mode = 0; S.src = 0;
+  S.gain = 1.0; S.dead = 5; S.smooth = 0.3;
 }
 void save() { EEPROM.put(0, S); }
 
-void setAngle(int a) {
-  a = constrain(a, 20, 160);
-  if (a != angle) { angle = a; servo.write(angle); }
+void cfgLine() {
+  // CFG,need,(lo,hi,ang)x5,calFlex,calF1,calF2,mode,src,gain*100,dead,smooth*100
+  Serial.print(F("CFG,")); Serial.print(S.need);
+  for (uint8_t b = 0; b < NB; b++) {
+    Serial.print(','); Serial.print(S.lo[b], 0); Serial.print(','); Serial.print(S.hi[b], 0);
+    Serial.print(','); Serial.print(S.ang[b]);
+  }
+  for (uint8_t i = 0; i < 3; i++) { Serial.print(','); Serial.print(calibrated(i)); }
+  Serial.print(','); Serial.print(S.mode); Serial.print(','); Serial.print(S.src);
+  Serial.print(','); Serial.print((int)round(S.gain * 100)); Serial.print(','); Serial.print(S.dead, 0);
+  Serial.print(','); Serial.println((int)round(S.smooth * 100));
 }
-
-const char* needName() {
-  switch (S.need) { case 1: return "both (weaker FSR decides)"; case 2: return "FSR 1 only";
-                    case 3: return "FSR 2 only"; default: return "any (stronger FSR decides)"; }
-}
-
-void cfgLine();
 
 void show() {
-  Serial.println(F("# ---------- settings ----------"));
   const char* nm[3] = {"flex", "fsr1", "fsr2"};
+  Serial.println(F("# ---------- settings ----------"));
   for (uint8_t i = 0; i < 3; i++) {
-    Serial.print(F("#  ")); Serial.print(nm[i]);
-    Serial.print(F("  rest=")); Serial.print(S.rest[i], 1);
-    Serial.print(F("  max="));  Serial.print(S.maxv[i], 1);
-    if (!calibrated(i)) Serial.print(F("   <-- NOT CALIBRATED (rest, then max)"));
+    Serial.print(F("#  ")); Serial.print(nm[i]); Serial.print(F(" rest=")); Serial.print(S.rest[i], 1);
+    Serial.print(F(" max=")); Serial.print(S.maxv[i], 1);
+    if (!calibrated(i)) Serial.print(F("  <-- NOT CALIBRATED"));
     Serial.println();
   }
-  Serial.print(F("#  need: ")); Serial.println(needName());
-  Serial.println(F("#  bands (force % -> servo deg), otherwise 90 deg:"));
-  for (uint8_t b = 0; b < NB; b++) {
-    if (!S.ang[b]) continue;
-    Serial.print(F("#    band ")); Serial.print(b + 1); Serial.print(F(": "));
-    Serial.print(S.lo[b], 0); Serial.print(F(" - ")); Serial.print(S.hi[b], 0);
-    Serial.print(F(" %  -> ")); Serial.print(S.ang[b]); Serial.println(F(" deg"));
+  Serial.print(F("#  mode=")); Serial.print(S.mode ? F("bands") : F("prop"));
+  Serial.print(F("  src=")); Serial.print(S.src ? F("bend") : F("force"));
+  Serial.print(F("  need=")); Serial.print(S.need);
+  Serial.print(F("  gain=")); Serial.print(S.gain, 2);
+  Serial.print(F("  dead=")); Serial.print(S.dead, 0);
+  Serial.print(F("%  smooth=")); Serial.println(S.smooth, 2);
+  for (uint8_t b = 0; b < NB; b++) if (S.ang[b]) {
+    Serial.print(F("#  band ")); Serial.print(b + 1); Serial.print(F(": ")); Serial.print(S.lo[b], 0);
+    Serial.print(F("-")); Serial.print(S.hi[b], 0); Serial.print(F("% -> ")); Serial.println(S.ang[b]);
   }
   Serial.println(F("# ms,bend%,fsr1%,fsr2%,used%,band,angle"));
   cfgLine();
 }
 
-// machine-readable settings for the MATLAB app:
-// CFG,need,lo1,hi1,ang1,...,lo5,hi5,ang5,calFlex,calFsr1,calFsr2
-void cfgLine() {
-  Serial.print(F("CFG,")); Serial.print(S.need);
-  for (uint8_t b = 0; b < NB; b++) {
-    Serial.print(','); Serial.print(S.lo[b], 0);
-    Serial.print(','); Serial.print(S.hi[b], 0);
-    Serial.print(','); Serial.print(S.ang[b]);
+// ------------------------------------------------------------------ servo
+void writeServo(float target) {
+  target = constrain(target, 20, 160);
+  angleF += constrain(target - angleF, -SLEW, SLEW);      // slew limit
+  int a = (int)round(angleF);
+  if (abs(a - angle) >= 1) {
+    if (!servo.attached()) servo.attach(PIN_SERVO);
+    servo.write(a); angle = a;
   }
-  for (uint8_t i = 0; i < 3; i++) { Serial.print(','); Serial.print(calibrated(i)); }
-  Serial.println();
-}
-
-void help() {
-  Serial.println(F("# band N LO HI DEG | band N off | need any|both|1|2"));
-  Serial.println(F("# rest | max | show | stream | reset"));
 }
 
 // ------------------------------------------------------------------ calibration
@@ -138,9 +143,9 @@ void doRest() {
   Serial.println(F("# REST: grasper open, hands off... (1 s)"));
   float sum[3] = {0, 0, 0};
   for (int n = 0; n < 50; n++) { float v[3]; readAll(v); for (uint8_t i = 0; i < 3; i++) sum[i] += v[i]; delay(20); }
-  for (uint8_t i = 0; i < 3; i++) S.rest[i] = sum[i] / 50;
+  for (uint8_t i = 0; i < 3; i++) { S.rest[i] = sum[i] / 50; filt[i] = S.rest[i]; }
   save();
-  Serial.println(F("# REST saved. Now type: max"));
+  Serial.println(F("# REST saved. Now: max"));
   cfgLine();
 }
 
@@ -154,60 +159,73 @@ void doMax() {
       if (fabs(v[i] - S.rest[i]) > fabs(ext[i] - S.rest[i])) ext[i] = v[i];
     delay(10);
   }
-  // 90 % of the hardest squeeze = 100 %, so a firm (not maximal) squeeze reaches the top band
   for (uint8_t i = 0; i < 3; i++) S.maxv[i] = S.rest[i] + 0.9 * (ext[i] - S.rest[i]);
   save();
   Serial.println(F("# MAX saved."));
   show();
 }
 
-// ------------------------------------------------------------------ bands
-int8_t findBand(float v) {
-  // stay in the current band until v leaves it by more than HYST
-  if (band >= 0 && S.ang[band] && v >= S.lo[band] - HYST && v <= S.hi[band] + HYST) return band;
-  for (uint8_t b = 0; b < NB; b++)
-    if (S.ang[b] && v >= S.lo[b] && v <= S.hi[b]) return b;
-  return -1;
-}
-
+// ------------------------------------------------------------------ commands
 void cmdBand(String arg) {
-  // "N LO HI DEG"  or  "N off"
   int n = arg.toInt();
-  if (n < 1 || n > NB) { Serial.println(F("# band number must be 1-5")); return; }
+  if (n < 1 || n > NB) { Serial.println(F("# band 1-5")); return; }
   uint8_t b = n - 1;
   int p1 = arg.indexOf(' ');
-  String rest = p1 < 0 ? "" : arg.substring(p1 + 1); rest.trim();
-  if (rest == "off") { S.ang[b] = 0; save(); show(); return; }
+  String r = p1 < 0 ? "" : arg.substring(p1 + 1); r.trim();
+  if (r == "off") { S.ang[b] = 0; save(); cfgLine(); return; }
   float v[3]; uint8_t k = 0;
-  while (rest.length() && k < 3) {
-    int p = rest.indexOf(' ');
-    v[k++] = (p < 0 ? rest : rest.substring(0, p)).toFloat();
-    rest = p < 0 ? "" : rest.substring(p + 1); rest.trim();
+  while (r.length() && k < 3) {
+    int p = r.indexOf(' ');
+    v[k++] = (p < 0 ? r : r.substring(0, p)).toFloat();
+    r = p < 0 ? "" : r.substring(p + 1); r.trim();
   }
-  if (k < 3 || v[1] <= v[0]) { Serial.println(F("# usage: band 2 35 65 130   (LO < HI)")); return; }
+  if (k < 3 || v[1] <= v[0]) { Serial.println(F("# usage: band 2 35 65 130")); return; }
   S.lo[b] = constrain(v[0], 0, 100); S.hi[b] = constrain(v[1], 0, 100);
   S.ang[b] = constrain((int)v[2], 20, 160);
-  save(); show();
+  save(); cfgLine();
 }
 
-// ------------------------------------------------------------------ commands
 void handleSerial() {
   if (!Serial.available()) return;
   String s = Serial.readStringUntil('\n'); s.trim(); s.toLowerCase();
   if (!s.length()) return;
+
+  // QuadStretcher manual protocol: t<N>p<DDD>   (t0p200 = relax / detach)
+  int p = s.indexOf('p');
+  if (s.charAt(0) == 't' && p > 1 && isDigit(s.charAt(1))) {
+    int val = s.substring(p + 1).toInt();
+    manual = true;
+    if (val >= 200) { servo.detach(); Serial.println(F("# servo relaxed (send auto to resume)")); }
+    else { angleF = constrain(val, 20, 160); angle = -1; writeServo(angleF); }
+    return;
+  }
+
   int sp = s.indexOf(' ');
   String cmd = sp < 0 ? s : s.substring(0, sp);
   String arg = sp < 0 ? "" : s.substring(sp + 1); arg.trim();
+  float x = arg.toFloat();
 
   if      (cmd == "rest")   doRest();
   else if (cmd == "max")    doMax();
   else if (cmd == "band")   cmdBand(arg);
-  else if (cmd == "need")   { S.need = arg == "both" ? 1 : (arg == "1" ? 2 : (arg == "2" ? 3 : 0)); save(); show(); }
-  else if (cmd == "show" || cmd == "bands") show();
+  else if (cmd == "mode")   { S.mode = arg == "bands" ? 1 : 0; save(); cfgLine(); }
+  else if (cmd == "src")    { S.src = arg == "bend" ? 1 : 0; save(); cfgLine(); }
+  else if (cmd == "need")   { S.need = arg == "both" ? 1 : (arg == "1" ? 2 : (arg == "2" ? 3 : 0)); save(); cfgLine(); }
+  else if (cmd == "gain")   { S.gain = constrain(x, -1, 1); save(); cfgLine(); }
+  else if (cmd == "dead")   { S.dead = constrain(x, 0, 50); save(); cfgLine(); }
+  else if (cmd == "smooth") { S.smooth = constrain(x, 0.05, 1); save(); cfgLine(); }
+  else if (cmd == "auto")   { manual = false; Serial.println(F("# auto")); }
+  else if (cmd == "show")   show();
   else if (cmd == "cfg")    cfgLine();
   else if (cmd == "stream") streaming = !streaming;
   else if (cmd == "reset")  { defaults(); save(); show(); }
-  else help();
+  else Serial.println(F("# rest|max|mode prop|bands|src force|bend|need any|both|1|2|gain|dead|smooth|band|show"));
+}
+
+int8_t findBand(float v) {
+  if (band >= 0 && S.ang[band] && v >= S.lo[band] - HYST && v <= S.hi[band] + HYST) return band;
+  for (uint8_t b = 0; b < NB; b++) if (S.ang[b] && v >= S.lo[b] && v <= S.hi[b]) return b;
+  return -1;
 }
 
 // ------------------------------------------------------------------ main
@@ -219,40 +237,51 @@ void setup() {
   if (S.magic != MAGIC) { defaults(); save(); }
   servo.attach(PIN_SERVO); servo.write(NEUTRAL);
   float v[3]; readAll(v); for (uint8_t i = 0; i < 3; i++) filt[i] = v[i];
-  Serial.println(F("# haptic_range (force bands) ready. Type: rest  then  max"));
+  Serial.println(F("# haptic_range ready (QuadStretcher-style). rest, then max."));
   show();
 }
 
 void loop() {
   handleSerial();
   static unsigned long last = 0;
+  static uint8_t tick = 0;
   unsigned long now = millis();
-  if (now - last < 50) return;               // 20 Hz
+  if (now - last < 20) return;                     // 50 Hz control (servo frame rate)
   last = now;
 
   float v[3]; readAll(v);
-  for (uint8_t i = 0; i < 3; i++) filt[i] += 0.5 * (v[i] - filt[i]);
+  for (uint8_t i = 0; i < 3; i++) filt[i] += S.smooth * (v[i] - filt[i]);
   float bend = pct(0, filt[0]), f1 = pct(1, filt[1]), f2 = pct(2, filt[2]);
 
-  float used;
+  float force;
   switch (S.need) {
-    case 1:  used = min(f1, f2); break;      // both must be in range
-    case 2:  used = f1; break;
-    case 3:  used = f2; break;
-    default: used = max(f1, f2);             // one or both in range
+    case 1:  force = min(f1, f2); break;
+    case 2:  force = f1; break;
+    case 3:  force = f2; break;
+    default: force = max(f1, f2);
   }
+  float used = S.src ? bend : force;
 
-  band = findBand(used);
-  setAngle(band >= 0 ? S.ang[band] : NEUTRAL);
-  digitalWrite(PIN_LED, band >= 0);
+  if (!manual) {
+    if (S.mode == 0) {
+      // QuadStretcher AllTactorStretch with a rest deadband
+      float mag = used <= S.dead ? 0 : (used - S.dead) / (100.0 - S.dead);
+      band = mag > 0 ? 0 : -1;
+      writeServo(NEUTRAL + S.gain * mag * DEG_RANGE);
+    } else {
+      band = findBand(used);
+      writeServo(band >= 0 ? S.ang[band] : NEUTRAL);
+    }
+  }
+  digitalWrite(PIN_LED, abs(angle - NEUTRAL) > 2);
 
-  if (streaming) {
+  if (streaming && (++tick & 1)) {                  // 25 Hz data
     Serial.print(now);      Serial.print(',');
     Serial.print(bend, 1);  Serial.print(',');
     Serial.print(f1, 1);    Serial.print(',');
     Serial.print(f2, 1);    Serial.print(',');
     Serial.print(used, 1);  Serial.print(',');
-    Serial.print(band + 1); Serial.print(',');
+    Serial.print(S.mode ? band + 1 : (band >= 0 ? 1 : 0)); Serial.print(',');
     Serial.println(angle);
   }
 }
