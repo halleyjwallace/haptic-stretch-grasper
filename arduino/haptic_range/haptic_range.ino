@@ -24,7 +24,7 @@
     need any             band chosen by the STRONGER FSR  (one OR both in range)  [default]
     need both            band chosen by the WEAKER FSR    (BOTH must be in range)
     need 1 | need 2      use only FSR 1 or FSR 2
-    rest | max | show | stream | reset | help
+    rest | max | show | cfg | stream | reset | help
     Settings are saved on the board (EEPROM).
 
   DATA LINE (20 Hz):  ms,bend%,fsr1%,fsr2%,used%,band,angle
@@ -91,6 +91,8 @@ const char* needName() {
                     case 3: return "FSR 2 only"; default: return "any (stronger FSR decides)"; }
 }
 
+void cfgLine();
+
 void show() {
   Serial.println(F("# ---------- settings ----------"));
   const char* nm[3] = {"flex", "fsr1", "fsr2"};
@@ -110,6 +112,20 @@ void show() {
     Serial.print(F(" %  -> ")); Serial.print(S.ang[b]); Serial.println(F(" deg"));
   }
   Serial.println(F("# ms,bend%,fsr1%,fsr2%,used%,band,angle"));
+  cfgLine();
+}
+
+// machine-readable settings for the MATLAB app:
+// CFG,need,lo1,hi1,ang1,...,lo5,hi5,ang5,calFlex,calFsr1,calFsr2
+void cfgLine() {
+  Serial.print(F("CFG,")); Serial.print(S.need);
+  for (uint8_t b = 0; b < NB; b++) {
+    Serial.print(','); Serial.print(S.lo[b], 0);
+    Serial.print(','); Serial.print(S.hi[b], 0);
+    Serial.print(','); Serial.print(S.ang[b]);
+  }
+  for (uint8_t i = 0; i < 3; i++) { Serial.print(','); Serial.print(calibrated(i)); }
+  Serial.println();
 }
 
 void help() {
@@ -125,6 +141,7 @@ void doRest() {
   for (uint8_t i = 0; i < 3; i++) S.rest[i] = sum[i] / 50;
   save();
   Serial.println(F("# REST saved. Now type: max"));
+  cfgLine();
 }
 
 void doMax() {
@@ -187,6 +204,7 @@ void handleSerial() {
   else if (cmd == "band")   cmdBand(arg);
   else if (cmd == "need")   { S.need = arg == "both" ? 1 : (arg == "1" ? 2 : (arg == "2" ? 3 : 0)); save(); show(); }
   else if (cmd == "show" || cmd == "bands") show();
+  else if (cmd == "cfg")    cfgLine();
   else if (cmd == "stream") streaming = !streaming;
   else if (cmd == "reset")  { defaults(); save(); show(); }
   else help();
