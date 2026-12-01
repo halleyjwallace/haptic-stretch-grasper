@@ -1,8 +1,8 @@
 # Haptic Stretch Grasper
 
 MAE 6800 project: two FSRs on a laparoscopic grasper measure grip force, and a servo
-gives skin-stretch feedback. When force falls in a set range (band), the servo turns
-to that band's angle.
+gives skin-stretch feedback using the QuadStretcher stretch law
+(servo = 90 + gain x magnitude x 70, clamped 20-160 deg), or fixed angles per force band.
 
 ```
 arduino/haptic_range/haptic_range.ino   Arduino code (upload this)
@@ -20,11 +20,11 @@ Servo : yellow -> D5, red -> 5V, brown -> GND
 
 ## Use
 
-1. Upload `haptic_range.ino`. Close the Arduino Serial Monitor.
-2. In MATLAB, run `HapticGrasper` and click **Connect**.
-3. **Rest** (grasper open, hands off), then **Max** (squeeze hard 2-3 times).
-4. Edit the force bands, choose *Either* or *Both* FSRs, click **Send bands to Arduino**.
-5. Squeeze. **Record** and **Save CSV** to keep a trial.
-
-Default bands: 10-35 % -> 110 deg, 35-65 % -> 130 deg, 65-100 % -> 160 deg, otherwise 90 deg.
+1. In MATLAB, `cd` to `matlab/`, run `HapticGrasper`, pick the port, click **Upload code**
+   (uses arduino-cli; it connects automatically afterwards). Close the Arduino Serial Monitor first.
+2. **Rest** (grasper open, hands off), then **Max** (squeeze hard 2-3 times).
+3. Choose a mode and click **Send settings to Arduino**:
+   - *Stretch follows force* (QuadStretcher): stretch grows smoothly with force.
+   - *Force bands*: e.g. 10-35 % -> 110 deg, 35-65 % -> 130 deg, 65-100 % -> 160 deg.
+4. Squeeze. **Record** and **Save CSV** to keep a trial.
 Settings are stored on the Arduino, so it also works without MATLAB.

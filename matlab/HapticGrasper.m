@@ -1,77 +1,120 @@
 function HapticGrasper(mode, outDir)
-%HAPTICGRASPER  One-screen app for the haptic grasper (Arduino sketch: haptic_range.ino).
+%HAPTICGRASPER  One-screen app for the haptic grasper (Arduino sketch: ../arduino/haptic_range).
 %
-%   1. Connect   2. Rest, then Max (squeeze hard)   3. Set force bands -> servo angle
-%   4. Squeeze: the live plot shows FSR force % and the servo angle.  Record -> Save CSV.
-%
-%   Close the Arduino Serial Monitor before connecting.
+%   Upload code -> Connect -> Rest, Max -> pick haptic settings -> Send -> squeeze.
+%   Record / Save CSV keeps a trial (time, bend %, FSR 1 %, FSR 2 %, servo angle).
 
 if nargin < 1, mode = ""; end
 if nargin < 2, outDir = tempdir; end
 
-WIN = 300;                                   % live window: 300 samples = 15 s at 20 Hz
-NEED_ITEMS = {'Either FSR is in the band','Both FSRs are in the band','FSR 1 only','FSR 2 only'};
+appDir = fileparts(mfilename('fullpath'));
+SKETCH = fullfile(appDir, '..', 'arduino', 'haptic_range');
+WIN = 375;                                   % 15 s at 25 Hz
+NEED_ITEMS = {'Either FSR (stronger one)','Both FSRs (weaker one)','FSR 1 only','FSR 2 only'};
+MODE_ITEMS = {'Stretch follows force (QuadStretcher)','Force bands -> fixed angles'};
+SRC_ITEMS  = {'FSR force','Flex bend'};
+DIR_ITEMS  = {'Up (90 -> 160)','Down (90 -> 20)'};
 GREEN = [0.1 0.55 0.2]; RED = [0.8 0.1 0.1]; GREY = [0.4 0.4 0.4];
 C1 = [0 0.45 0.74]; C2 = [0.47 0.67 0.19]; CA = [0.85 0.33 0.1];
 
 sp = []; tmr = []; rx = ""; gotData = false; cfgAsked = false;
-buf = nan(WIN, 7);                           % ms,bend,f1,f2,used,band,angle
-rec = zeros(0, 7); recording = false;
+buf = nan(WIN, 7); rec = zeros(0, 7); recording = false;
 bandH = gobjects(0);
 
 % ------------------------------------------------------------------ layout
-fig = uifigure('Name','Haptic Grasper','Position',[60 60 1120 680]);
+fig = uifigure('Name','Haptic Grasper','Position',[50 50 1160 720]);
 fig.CloseRequestFcn = @onClose;
-g = uigridlayout(fig,[1 2]); g.ColumnWidth = {360,'1x'};
+g = uigridlayout(fig,[1 2]); g.ColumnWidth = {380,'1x'};
 
-L = uigridlayout(g,[13 2]); L.ColumnWidth = {'1x','1x'};
-L.RowHeight = {30,32,'fit',12,'fit',40,'fit',12,'fit',180,30,30,'1x'};
-row = @(h,r) set(h,'Layout',matlab.ui.layout.GridLayoutOptions('Row',r,'Column',[1 2]));
+L = uigridlayout(g,[17 2]); L.ColumnWidth = {150,'1x'}; L.RowSpacing = 6;
+L.RowHeight = {30,30,'fit',8,'fit',38,'fit',8,'fit',28,28,28,28,28,'1x',32,'fit'};
 
-ddPort = uidropdown(L,'Items',portList()); ddPort.Layout.Row = 1; ddPort.Layout.Column = 1;
-btnConn = uibutton(L,'Text','Connect','FontWeight','bold','ButtonPushedFcn',@onConnect);
-btnConn.Layout.Row = 1; btnConn.Layout.Column = 2;
-row(uibutton(L,'Text','Refresh ports','ButtonPushedFcn',@(~,~) set(ddPort,'Items',portList())), 2);
-lblStatus = uilabel(L,'Text','Not connected','WordWrap','on','FontColor',GREY); row(lblStatus, 3);
+ddPort = uidropdown(L,'Items',portList()); at(ddPort,1,1);
+btnConn = uibutton(L,'Text','Connect','FontWeight','bold','ButtonPushedFcn',@onConnect); at(btnConn,1,2);
+at(uibutton(L,'Text','Upload code','ButtonPushedFcn',@onUpload),2,1);
+at(uibutton(L,'Text','Refresh ports','ButtonPushedFcn',@(~,~) set(ddPort,'Items',portList())),2,2);
+lblStatus = uilabel(L,'Text','Not connected','WordWrap','on','FontColor',GREY); at(lblStatus,3,[1 2]);
 
-row(uilabel(L,'Text',''), 4);
-row(uilabel(L,'Text',sprintf(['CALIBRATE  -  open grasper, hands off, click Rest.\n' ...
-    'Then click Max and squeeze HARD 2-3 times (4 s).']),'FontWeight','bold','WordWrap','on'), 5);
-btnRest = uibutton(L,'Text','1. Rest','FontSize',15,'ButtonPushedFcn',@(~,~) send("rest"));
-btnRest.Layout.Row = 6; btnRest.Layout.Column = 1;
-btnMax = uibutton(L,'Text','2. Max','FontSize',15,'ButtonPushedFcn',@(~,~) send("max"));
-btnMax.Layout.Row = 6; btnMax.Layout.Column = 2;
-lblCal = uilabel(L,'Text','','WordWrap','on'); row(lblCal, 7);
+at(uilabel(L,'Text',''),4,[1 2]);
+at(uilabel(L,'Text',sprintf('CALIBRATE  -  open, hands off: Rest.\nThen Max and squeeze HARD 2-3 times.'), ...
+    'FontWeight','bold','WordWrap','on'),5,[1 2]);
+at(uibutton(L,'Text','1. Rest','FontSize',15,'ButtonPushedFcn',@(~,~) send("rest")),6,1);
+at(uibutton(L,'Text','2. Max','FontSize',15,'ButtonPushedFcn',@(~,~) send("max")),6,2);
+lblCal = uilabel(L,'Text','','WordWrap','on'); at(lblCal,7,[1 2]);
 
-row(uilabel(L,'Text',''), 8);
-row(uilabel(L,'Text','FORCE BANDS  -  force % -> servo angle (angle 0 = unused)','FontWeight','bold','WordWrap','on'), 9);
+at(uilabel(L,'Text',''),8,[1 2]);
+at(uilabel(L,'Text','HAPTICS','FontWeight','bold'),9,[1 2]);
+at(uilabel(L,'Text','Mode'),10,1);
+ddMode = uidropdown(L,'Items',MODE_ITEMS,'ValueChangedFcn',@(~,~) modeView()); at(ddMode,10,2);
+at(uilabel(L,'Text','Input'),11,1);
+ddSrc = uidropdown(L,'Items',SRC_ITEMS); at(ddSrc,11,2);
+at(uilabel(L,'Text','Which FSR'),12,1);
+ddNeed = uidropdown(L,'Items',NEED_ITEMS); at(ddNeed,12,2);
+at(uilabel(L,'Text','Stretch direction'),13,1);
+dirG = uigridlayout(L,[1 2]); dirG.Padding = [0 0 0 0]; dirG.ColumnWidth = {'1x',80}; at(dirG,13,2);
+ddDir = uidropdown(dirG,'Items',DIR_ITEMS);
+spMax = uispinner(dirG,'Limits',[0 70],'Value',70,'Step',5,'ValueDisplayFormat',['%.0f' char(176)],'Tooltip','max stretch');
+at(uilabel(L,'Text','Ignore below (%)'),14,1);
+spDead = uispinner(L,'Limits',[0 50],'Value',5,'Tooltip','force % treated as zero (removes rest noise)', ...
+    'ValueChangedFcn',@(~,~) modeView()); at(spDead,14,2);
 tbl = uitable(L,'Data',array2table([10 35 110; 35 65 130; 65 100 160; 0 0 0; 0 0 0], ...
-    'VariableNames',{'from_pct','to_pct','angle_deg'}),'ColumnEditable',true,'RowName',{'1','2','3','4','5'});
-row(tbl, 10);
-ddNeed = uidropdown(L,'Items',NEED_ITEMS); row(ddNeed, 11);
-row(uibutton(L,'Text','Send bands to Arduino','FontWeight','bold','ButtonPushedFcn',@onSendBands), 12);
-
-recG = uigridlayout(L,[2 2]); recG.Padding = [0 10 0 0]; recG.RowHeight = {36,'fit'};
-recG.Layout.Row = 13; recG.Layout.Column = [1 2];
+    'VariableNames',{'from_pct','to_pct','angle_deg'}),'ColumnEditable',true,'RowName',{'1','2','3','4','5'}, ...
+    'CellEditCallback',@(~,~) modeView());
+at(tbl,15,[1 2]);
+lblProp = uilabel(L,'Text',sprintf(['servo = 90 + gain x magnitude x 70  (QuadStretcher)\n' ...
+    'magnitude = input %% above "Ignore below", scaled 0..1']),'WordWrap','on','FontColor',GREY,'VerticalAlignment','top');
+at(lblProp,15,[1 2]);
+at(uibutton(L,'Text','Send settings to Arduino','FontWeight','bold','ButtonPushedFcn',@onSend),16,[1 2]);
+recG = uigridlayout(L,[2 2]); recG.Padding = [0 6 0 0]; recG.RowHeight = {34,'fit'}; at(recG,17,[1 2]);
 btnRec = uibutton(recG,'Text',[char(9679) ' Record'],'FontSize',14,'ButtonPushedFcn',@onRecord);
 uibutton(recG,'Text','Save CSV','FontSize',14,'ButtonPushedFcn',@onSave);
-lblRec = uilabel(recG,'Text','','WordWrap','on','VerticalAlignment','top'); lblRec.Layout.Row = 2; lblRec.Layout.Column = [1 2];
+lblRec = uilabel(recG,'Text','','WordWrap','on'); lblRec.Layout.Row = 2; lblRec.Layout.Column = [1 2];
 
 R = uigridlayout(g,[3 1]); R.RowHeight = {80,'2x','1x'};
 big = uigridlayout(R,[1 3]);
 lblF1 = bigLabel(big,'FSR 1',C1); lblF2 = bigLabel(big,'FSR 2',C2); lblA = bigLabel(big,'Servo',CA);
-
 axF = uiaxes(R); hold(axF,'on'); grid(axF,'on');
-ylabel(axF,'force (% of max)'); ylim(axF,[0 105]); xlim(axF,[-WIN/20 0]);
+ylabel(axF,'% of max'); ylim(axF,[0 105]); xlim(axF,[-15 0]);
 lnF1 = plot(axF, nan, nan, '-', 'LineWidth', 1.6, 'Color', C1, 'DisplayName', 'FSR 1');
 lnF2 = plot(axF, nan, nan, '-', 'LineWidth', 1.6, 'Color', C2, 'DisplayName', 'FSR 2');
-legend(axF, [lnF1 lnF2], 'Location', 'northwest', 'AutoUpdate', 'off');
+lnB  = plot(axF, nan, nan, ':', 'LineWidth', 1.4, 'Color', [0.5 0.5 0.5], 'DisplayName', 'flex bend');
+legend(axF, [lnF1 lnF2 lnB], 'Location', 'northwest', 'AutoUpdate', 'off');
 axA = uiaxes(R); grid(axA,'on'); hold(axA,'on');
-xlabel(axA,'time (s)'); ylabel(axA,'servo (deg)'); ylim(axA,[80 165]); xlim(axA,[-WIN/20 0]);
+xlabel(axA,'time (s)'); ylabel(axA,'servo (deg)'); ylim(axA,[15 165]); xlim(axA,[-15 0]);
+yline(axA, 90, '--', 'neutral', 'Color', [0.6 0.6 0.6]);
 lnA = stairs(axA, nan, nan, '-', 'LineWidth', 1.8, 'Color', CA);
 
-drawBands();
+modeView();
 if mode == "selftest", selfTest(); end
+
+% ------------------------------------------------------------------ upload
+    function onUpload(~,~)
+        port = string(ddPort.Value);
+        if port == "(none found)", uialert(fig,'Plug in the Arduino and click Refresh ports.','No port'); return; end
+        if ~isempty(sp), disconnect(); pause(0.3); end
+        cli = findCli();
+        if isempty(cli), uialert(fig,'arduino-cli not found. Upload from the Arduino IDE instead.','No arduino-cli'); return; end
+        status(GREY, 'Compiling and uploading (about 15 s)...'); drawnow;
+        cmd = sprintf('"%s" compile --upload -b arduino:avr:uno -p %s "%s" 2>&1', cli, port, SKETCH);
+        [st, out] = system(cmd);
+        if st == 0
+            status(GREEN, [char(10003) ' Code uploaded. Connecting...']); drawnow; pause(0.5);
+            onConnect();
+        else
+            lines = splitlines(strtrim(out));
+            status(RED, [char(10007) ' Upload failed']);
+            uialert(fig, strjoin(lines(max(1,end-6):end), newline), 'Upload failed');
+        end
+    end
+
+    function cli = findCli()
+        cands = {fullfile(getenv('HOME'),'.local','bin','arduino-cli'), '/opt/homebrew/bin/arduino-cli', ...
+                 '/usr/local/bin/arduino-cli', 'C:\Program Files\Arduino CLI\arduino-cli.exe'};
+        cli = '';
+        for k = 1:numel(cands), if isfile(cands{k}), cli = cands{k}; return; end, end
+        [st, p] = system('which arduino-cli');
+        if st == 0, cli = strtrim(p); end
+    end
 
 % ------------------------------------------------------------------ serial
     function onConnect(~,~)
@@ -86,7 +129,7 @@ if mode == "selftest", selfTest(); end
             return;
         end
         rx = ""; gotData = false; cfgAsked = false;
-        tmr = timer('ExecutionMode','fixedSpacing','Period',0.05,'BusyMode','drop','TimerFcn',@poll);
+        tmr = timer('ExecutionMode','fixedSpacing','Period',0.04,'BusyMode','drop','TimerFcn',@poll);
         start(tmr);
         btnConn.Text = 'Disconnect'; status(GREY, 'Connected - waiting for the Arduino (2 s)...');
     end
@@ -111,9 +154,7 @@ if mode == "selftest", selfTest(); end
             if n == 0, return; end
             parts = split(rx + string(read(sp, n, "char")), newline);
             rx = parts(end);
-            for k = 1:numel(parts) - 1
-                handleLine(strtrim(parts(k)));
-            end
+            for k = 1:numel(parts) - 1, handleLine(strtrim(parts(k))); end
             refreshLive();
         catch ME
             status(RED, "error: " + ME.message);
@@ -126,15 +167,12 @@ if mode == "selftest", selfTest(); end
         elseif startsWith(s, "#")
             if contains(s, "REST saved"), status(GREEN, [char(10003) ' Rest saved. Now click Max.']); end
             if contains(s, "MAX saved"),  status(GREEN, [char(10003) ' Max saved. Squeeze to test.']); end
-            if contains(s, "haptic_range"), status(GREY, 'Arduino ready.'); end
         else
             v = str2double(split(s, ","));
             if numel(v) == 7 && all(~isnan(v))
                 buf = [buf(2:end,:); v'];
                 if recording, rec(end+1,:) = v'; end
-                if ~gotData
-                    gotData = true; status(GREEN, [char(10003) ' Receiving data']);
-                end
+                if ~gotData, gotData = true; status(GREEN, [char(10003) ' Receiving data']); end
                 if ~cfgAsked && ~isempty(sp), cfgAsked = true; writeline(sp, "cfg"); end
             end
         end
@@ -142,48 +180,65 @@ if mode == "selftest", selfTest(); end
 
 % ------------------------------------------------------------------ settings
     function applyCfg(v)
-        % v = need, (lo,hi,ang) x 5, calFlex, calF1, calF2
-        if numel(v) ~= 19, return; end
+        % need, (lo,hi,ang)x5, cal x3, mode, src, gain*100, dead, smooth*100
+        if numel(v) ~= 24, return; end
         ddNeed.Value = NEED_ITEMS{v(1) + 1};
-        B = reshape(v(2:16), 3, 5)';
-        B(B(:,3) == 0, :) = 0;
+        B = reshape(v(2:16), 3, 5)'; B(B(:,3) == 0, :) = 0;
         tbl.Data = array2table(B, 'VariableNames', {'from_pct','to_pct','angle_deg'});
-        ok = v(17:19) == 1; nm = {'flex','FSR 1','FSR 2'};
+        ok = v(17:19) == 1;
         if all(ok(2:3))
-            lblCal.Text = [char(10003) ' Calibrated (FSR 1, FSR 2' ternary(ok(1), ', flex', '') ')']; lblCal.FontColor = GREEN;
+            lblCal.Text = [char(10003) ' FSRs calibrated' ternary(ok(1), ' (flex too)', '')]; lblCal.FontColor = GREEN;
         else
+            nm = {'flex','FSR 1','FSR 2'};
             lblCal.Text = [char(10007) ' Not calibrated: ' strjoin(nm(~ok), ', ')]; lblCal.FontColor = RED;
         end
-        drawBands();
+        ddMode.Value = MODE_ITEMS{v(20) + 1};
+        ddSrc.Value  = SRC_ITEMS{v(21) + 1};
+        gain = v(22) / 100;
+        ddDir.Value = DIR_ITEMS{1 + (gain < 0)};
+        spMax.Value = min(70, round(abs(gain) * 70));
+        spDead.Value = v(23);
+        modeView();
     end
 
-    function onSendBands(~,~)
+    function onSend(~,~)
         if isempty(sp), uialert(fig,'Connect first.','Not connected'); return; end
+        modes = ["prop","bands"]; srcs = ["force","bend"]; needs = ["any","both","1","2"];
+        sgn = 1 - 2 * strcmp(ddDir.Value, DIR_ITEMS{2});
+        cmds = ["mode " + modes(strcmp(MODE_ITEMS, ddMode.Value)), ...
+                "src " + srcs(strcmp(SRC_ITEMS, ddSrc.Value)), ...
+                "need " + needs(strcmp(NEED_ITEMS, ddNeed.Value)), ...
+                sprintf("gain %.2f", sgn * spMax.Value / 70), ...
+                sprintf("dead %g", spDead.Value)];
         B = table2array(tbl.Data);
         for b = 1:5
             if B(b,3) > 0 && B(b,2) > B(b,1)
-                writeline(sp, sprintf('band %d %g %g %d', b, B(b,1), B(b,2), round(B(b,3))));
+                cmds(end+1) = sprintf("band %d %g %g %d", b, B(b,1), B(b,2), round(B(b,3))); %#ok<AGROW>
             else
-                writeline(sp, sprintf('band %d off', b));
+                cmds(end+1) = sprintf("band %d off", b); %#ok<AGROW>
             end
-            pause(0.15);                     % let the Arduino keep up
         end
-        needArgs = ["any","both","1","2"];
-        writeline(sp, "need " + needArgs(strcmp(NEED_ITEMS, ddNeed.Value)));
-        status(GREEN, [char(10003) ' Bands sent']);
-        drawBands();
+        for c = cmds, writeline(sp, c); pause(0.12); end
+        status(GREEN, [char(10003) ' Settings sent (saved on the Arduino)']);
+        modeView();
     end
 
-    function drawBands()
+    function modeView()
+        bands = strcmp(ddMode.Value, MODE_ITEMS{2});
+        tbl.Visible = bands; lblProp.Visible = ~bands;
+        ddDir.Enable = ~bands; spMax.Enable = ~bands; spDead.Enable = ~bands;
         delete(bandH); bandH = gobjects(0);
-        B = table2array(tbl.Data);
-        cols = lines(5);
-        for b = 1:5
-            if B(b,3) > 0 && B(b,2) > B(b,1)
-                bandH(end+1) = yregion(axF, B(b,1), B(b,2), 'FaceColor', cols(b,:), 'FaceAlpha', 0.08); %#ok<AGROW>
-                bandH(end+1) = text(axF, -0.2, (B(b,1)+B(b,2))/2, sprintf('band %d: %d%s', b, round(B(b,3)), char(176)), ...
-                    'Color', [0.35 0.35 0.35], 'FontSize', 11, 'HorizontalAlignment', 'right'); %#ok<AGROW>
+        if bands
+            B = table2array(tbl.Data); cols = lines(5);
+            for b = 1:5
+                if B(b,3) > 0 && B(b,2) > B(b,1)
+                    bandH(end+1) = yregion(axF, B(b,1), B(b,2), 'FaceColor', cols(b,:), 'FaceAlpha', 0.08); %#ok<AGROW>
+                    bandH(end+1) = text(axF, -0.2, (B(b,1)+B(b,2))/2, sprintf('band %d: %d%s', b, round(B(b,3)), char(176)), ...
+                        'Color', [0.35 0.35 0.35], 'HorizontalAlignment', 'right'); %#ok<AGROW>
+                end
             end
+        else
+            bandH = yline(axF, spDead.Value, '--', 'ignore below', 'Color', [0.6 0.6 0.6]);
         end
     end
 
@@ -194,16 +249,17 @@ if mode == "selftest", selfTest(); end
         t = (buf(ok,1) - buf(end,1)) / 1000;
         set(lnF1, 'XData', t, 'YData', buf(ok,3));
         set(lnF2, 'XData', t, 'YData', buf(ok,4));
+        set(lnB,  'XData', t, 'YData', buf(ok,2));
         set(lnA,  'XData', t, 'YData', buf(ok,7));
         last = buf(end,:);
         lblF1.Text = sprintf('FSR 1\n%.0f %%', last(3));
         lblF2.Text = sprintf('FSR 2\n%.0f %%', last(4));
-        if last(6) > 0
-            lblA.Text = sprintf('Servo\n%d%s  (band %d)', last(7), char(176), last(6));
+        if abs(last(7) - 90) > 2
+            lblA.Text = sprintf('Servo\n%d%s  stretching', last(7), char(176));
         else
-            lblA.Text = sprintf('Servo\n%d%s  (off)', last(7), char(176));
+            lblA.Text = sprintf('Servo\n%d%s  neutral', last(7), char(176));
         end
-        if recording, lblRec.Text = sprintf('Recording... %.1f s', size(rec,1) / 20); end
+        if recording, lblRec.Text = sprintf('Recording... %.1f s', size(rec,1) / 25); end
     end
 
 % ------------------------------------------------------------------ record / save
@@ -212,9 +268,8 @@ if mode == "selftest", selfTest(); end
             rec = zeros(0, 7); recording = true;
             btnRec.Text = [char(9632) ' Stop']; lblRec.Text = 'Recording...';
         else
-            recording = false;
-            btnRec.Text = [char(9679) ' Record'];
-            lblRec.Text = sprintf('Recorded %.1f s. Click Save CSV.', size(rec,1) / 20);
+            recording = false; btnRec.Text = [char(9679) ' Record'];
+            lblRec.Text = sprintf('Recorded %.1f s. Click Save CSV.', size(rec,1) / 25);
         end
     end
 
@@ -224,13 +279,14 @@ if mode == "selftest", selfTest(); end
         figure(fig);
         if isequal(f, 0), return; end
         T = array2table([(rec(:,1) - rec(1,1)) / 1000, rec(:,2:7)], 'VariableNames', ...
-            {'time_s','bend_pct','fsr1_pct','fsr2_pct','used_pct','band','servo_deg'});
+            {'time_s','bend_pct','fsr1_pct','fsr2_pct','input_pct','band','servo_deg'});
         writetable(T, fullfile(p, f));
         lblRec.Text = sprintf('%s Saved %s', char(10003), fullfile(p, f));
     end
 
 % ------------------------------------------------------------------ helpers
     function status(c, txt), lblStatus.Text = txt; lblStatus.FontColor = c; end
+    function at(h, r, c), h.Layout.Row = r; h.Layout.Column = c; end
 
     function h = bigLabel(parent, name, c)
         h = uilabel(parent,'Text',sprintf('%s\n--',name),'FontSize',22,'FontWeight','bold', ...
@@ -252,15 +308,15 @@ if mode == "selftest", selfTest(); end
     end
 
     function selfTest()
-        applyCfg([0 10 35 110 35 65 130 65 100 160 0 0 0 0 0 0 1 1 1]');
+        applyCfg([0 10 35 110 35 65 130 65 100 160 0 0 0 0 0 0 1 1 1 0 0 100 5 30]');
         for i = 1:WIN
-            tt = i / 20; f1 = max(0, 80*sin(tt/2.2)^2 - 5); f2 = 0.9*f1;
-            used = max(f1, f2); b = find(used >= [10 35 65], 1, 'last'); if isempty(b), b = 0; end
-            angs = [90 110 130 160];
-            handleLine(sprintf('%d,%.1f,%.1f,%.1f,%.1f,%d,%d', round(tt*1000), f1/2, f1, f2, used, b, angs(b+1)));
+            tt = i / 25; f1 = max(0, 85*sin(tt/2.2)^2 - 3) + 0.8*randn; f2 = 0.9*f1;
+            used = max(f1, f2); mag = max(0, (used - 5) / 95);
+            handleLine(sprintf('%d,%.1f,%.1f,%.1f,%.1f,%d,%d', round(tt*1000), 0.6*f1, f1, f2, used, mag > 0, round(90 + mag*70)));
         end
         refreshLive(); drawnow; pause(0.5);
         exportapp(fig, fullfile(outDir, 'haptic_grasper.png'));
+        fprintf('cli: %s\n', findCli());
         onClose();
     end
 end
