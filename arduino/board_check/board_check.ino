@@ -5,7 +5,7 @@
   Every 0.2 s prints, for FSR 1 (A0), flex (A1), FSR 2 (A2):
      volts, noise (counts, std of 50 reads) and a status word
   Commands (Serial Monitor, Newline):
-     s   sweep the servo 90 -> 160 -> 20 -> 90   (watch the noise while it moves)
+     s   sweep both servos (D5, D6 opposite)   (watch the noise while they move)
      n   servo to 90 (neutral)
      p   toggle plotter-only output
 
@@ -19,7 +19,7 @@
 
 const uint8_t PINS[3] = {A0, A1, A2};
 const char*   NAMES[3] = {"FSR1", "Flex", "FSR2"};
-Servo servo;
+Servo servo, servo2;     // D5, D6
 bool plotOnly = false;
 
 void measure(uint8_t pin, float &mean, float &sd) {
@@ -45,14 +45,15 @@ void sweep() {
   int path[] = {90, 160, 20, 90};
   for (int k = 0; k < 3; k++) {
     int a = path[k], b = path[k + 1], st = b > a ? 2 : -2;
-    for (int x = a; x != b; x += st) { servo.write(x); delay(15); }
+    for (int x = a; x != b; x += st) { servo.write(x); servo2.write(180 - x); delay(15); }
   }
-  servo.write(90);
+  servo.write(90); servo2.write(90);
 }
 
 void setup() {
   Serial.begin(115200);
   servo.attach(5); servo.write(90);
+  servo2.attach(6); servo2.write(90);
   Serial.println(F("# board_check: s = sweep servo, n = neutral, p = plotter-only"));
 }
 
@@ -60,7 +61,7 @@ void loop() {
   if (Serial.available()) {
     char c = Serial.read();
     if (c == 's') { Serial.println(F("# sweeping servo...")); sweep(); }
-    if (c == 'n') servo.write(90);
+    if (c == 'n') { servo.write(90); servo2.write(90); }
     if (c == 'p') plotOnly = !plotOnly;
   }
   for (uint8_t ch = 0; ch < 3; ch++) {

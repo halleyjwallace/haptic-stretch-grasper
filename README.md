@@ -10,13 +10,14 @@ arduino/board_check/board_check.ino     hardware test while building (Serial Mon
 matlab/HapticGrasper.m                  MATLAB app (one screen)
 ```
 
-## Wiring (Arduino Uno)
+## Wiring (Arduino Nano Every or Uno)
 
 ```
 FSR 1 : 5V -> FSR  -> A0 , 22k A0 -> GND
 FSR 2 : 5V -> FSR  -> A2 , 22k A2 -> GND
 Flex  : 5V -> flex -> A1 , 22k A1 -> GND   (jaw opening, logged)
-Servo : yellow -> D5, red -> 5V, brown -> GND
+Servo 1: signal -> D5, red -> 5V, brown -> GND
+Servo 2: signal -> D6, red -> 5V, brown -> GND   (moves opposite to servo 1)
 ```
 
 ## Use
