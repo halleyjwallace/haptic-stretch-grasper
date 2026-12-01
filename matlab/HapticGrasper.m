@@ -94,8 +94,9 @@ if mode == "selftest", selfTest(); end
         if ~isempty(sp), disconnect(); pause(0.3); end
         cli = findCli();
         if isempty(cli), uialert(fig,'arduino-cli not found. Upload from the Arduino IDE instead.','No arduino-cli'); return; end
-        status(GREY, 'Compiling and uploading (about 15 s)...'); drawnow;
-        cmd = sprintf('"%s" compile --upload -b arduino:avr:uno -p %s "%s" 2>&1', cli, port, SKETCH);
+        fqbn = detectBoard(cli, port);
+        status(GREY, sprintf('Compiling and uploading to %s (about 20 s)...', fqbn)); drawnow;
+        cmd = sprintf('"%s" compile --upload -b %s -p %s "%s" 2>&1', cli, fqbn, port, SKETCH);
         [st, out] = system(cmd);
         if st == 0
             status(GREEN, [char(10003) ' Code uploaded. Connecting...']); drawnow; pause(0.5);
@@ -104,6 +105,19 @@ if mode == "selftest", selfTest(); end
             lines = splitlines(strtrim(out));
             status(RED, [char(10007) ' Upload failed']);
             uialert(fig, strjoin(lines(max(1,end-6):end), newline), 'Upload failed');
+        end
+    end
+
+    function fqbn = detectBoard(cli, port)
+        % ask arduino-cli which board is on this port; default to Nano Every
+        fqbn = 'arduino:megaavr:nona4809';
+        [st, out] = system(sprintf('"%s" board list 2>&1', cli));
+        if st ~= 0, return; end
+        for ln = splitlines(string(out))'
+            if startsWith(ln, port)
+                tok = regexp(ln, '(arduino:\w+:\w+)', 'tokens', 'once');
+                if ~isempty(tok), fqbn = char(tok{1}); end
+            end
         end
     end
 

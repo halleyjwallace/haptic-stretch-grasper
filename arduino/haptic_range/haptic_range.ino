@@ -13,7 +13,9 @@
     FSR 1 : 5V -> FSR  -> A0 , 22k A0 -> GND
     FSR 2 : 5V -> FSR  -> A2 , 22k A2 -> GND
     Flex  : 5V -> flex -> A1 , 22k A1 -> GND
-    Servo : yellow -> D5, red -> 5V, brown -> GND       (board LED D13 = stretching)
+    Servo 1 : signal -> D5, red -> 5V, brown -> GND     (board LED D13 = stretching)
+    Servo 2 : signal -> D6  - moves OPPOSITE to servo 1 (QuadStretcher counteracting tactor pair)
+    Board: Uno, Nano or Nano Every
 
   MODES
     mode prop    continuous stretch, like QuadStretcher (default)
@@ -26,7 +28,8 @@
     gain 1.0                   -1..1 : direction and size of stretch (1 -> 90..160, -1 -> 90..20)
     dead 5                     % ignored at rest (stops noise twitching the tactor)
     smooth 0.3                 0..1 : lower = smoother but slower
-    t1p120 | t0p090 | t0p200   QuadStretcher manual commands (manual mode); t0p200 = relax
+    mirror 1 | mirror 0        servo 2 opposite to servo 1 (default) / same as servo 1
+    t1p120 | t2p060 | t0p090   QuadStretcher manual commands (t0 = both); t0p200 = relax
     auto                       leave manual mode
     show | cfg | stream | reset
 
@@ -36,12 +39,12 @@
 #include <Servo.h>
 #include <EEPROM.h>
 
-const uint8_t PIN_FLEX = A1, PIN_FSR1 = A0, PIN_FSR2 = A2, PIN_SERVO = 5, PIN_LED = 13;
+const uint8_t PIN_FLEX = A1, PIN_FSR1 = A0, PIN_FSR2 = A2, PIN_SERVO = 5, PIN_SERVO2 = 6, PIN_LED = 13;
 const int NEUTRAL = 90, DEG_RANGE = 70;          // QuadStretcher: 90 +/- 70
 const uint8_t NB = 5;
 const float HYST = 3.0;                           // % margin before leaving a band
 const float SLEW = 6.0;                           // max servo change per 20 ms step (300 deg/s)
-const uint16_t MAGIC = 0x4A54;
+const uint16_t MAGIC = 0x4A55;
 
 struct Settings {
   uint16_t magic;
@@ -52,10 +55,11 @@ struct Settings {
   uint8_t mode;                                   // 0 prop, 1 bands
   uint8_t src;                                    // 0 force, 1 bend
   float gain, dead, smooth;
+  uint8_t mirror;                                 // 1: servo 2 = 180 - servo 1
 };
 Settings S;
 
-Servo servo;
+Servo servo, servo2;
 bool streaming = true, manual = false;
 float angleF = NEUTRAL;                           // smoothed command
 int angle = NEUTRAL;
@@ -87,7 +91,7 @@ void defaults() {
   S.lo[1] = 35; S.hi[1] = 65;  S.ang[1] = 130;
   S.lo[2] = 65; S.hi[2] = 100; S.ang[2] = 160;
   S.need = 0; S.mode = 0; S.src = 0;
-  S.gain = 1.0; S.dead = 5; S.smooth = 0.3;
+  S.gain = 1.0; S.dead = 5; S.smooth = 0.3; S.mirror = 1;
 }
 void save() { EEPROM.put(0, S); }
 
@@ -118,7 +122,8 @@ void show() {
   Serial.print(F("  need=")); Serial.print(S.need);
   Serial.print(F("  gain=")); Serial.print(S.gain, 2);
   Serial.print(F("  dead=")); Serial.print(S.dead, 0);
-  Serial.print(F("%  smooth=")); Serial.println(S.smooth, 2);
+  Serial.print(F("%  smooth=")); Serial.print(S.smooth, 2);
+  Serial.print(F("  mirror=")); Serial.println(S.mirror);
   for (uint8_t b = 0; b < NB; b++) if (S.ang[b]) {
     Serial.print(F("#  band ")); Serial.print(b + 1); Serial.print(F(": ")); Serial.print(S.lo[b], 0);
     Serial.print(F("-")); Serial.print(S.hi[b], 0); Serial.print(F("% -> ")); Serial.println(S.ang[b]);
@@ -134,7 +139,10 @@ void writeServo(float target) {
   int a = (int)round(angleF);
   if (abs(a - angle) >= 1) {
     if (!servo.attached()) servo.attach(PIN_SERVO);
-    servo.write(a); angle = a;
+    if (!servo2.attached()) servo2.attach(PIN_SERVO2);
+    servo.write(a);
+    servo2.write(S.mirror ? 180 - a : a);
+    angle = a;
   }
 }
 
@@ -193,10 +201,14 @@ void handleSerial() {
   // QuadStretcher manual protocol: t<N>p<DDD>   (t0p200 = relax / detach)
   int p = s.indexOf('p');
   if (s.charAt(0) == 't' && p > 1 && isDigit(s.charAt(1))) {
+    int tactor = s.substring(1, p).toInt();
     int val = s.substring(p + 1).toInt();
     manual = true;
-    if (val >= 200) { servo.detach(); Serial.println(F("# servo relaxed (send auto to resume)")); }
-    else { angleF = constrain(val, 20, 160); angle = -1; writeServo(angleF); }
+    if (val >= 200) { servo.detach(); servo2.detach(); Serial.println(F("# servos relaxed (send auto to resume)")); return; }
+    val = constrain(val, 20, 160);
+    if (tactor == 1)      { if (!servo.attached()) servo.attach(PIN_SERVO);   servo.write(val);  angle = val; angleF = val; }
+    else if (tactor == 2) { if (!servo2.attached()) servo2.attach(PIN_SERVO2); servo2.write(val); }
+    else                  { angleF = val; angle = -1; writeServo(val); }
     return;
   }
 
@@ -214,6 +226,7 @@ void handleSerial() {
   else if (cmd == "gain")   { S.gain = constrain(x, -1, 1); save(); cfgLine(); }
   else if (cmd == "dead")   { S.dead = constrain(x, 0, 50); save(); cfgLine(); }
   else if (cmd == "smooth") { S.smooth = constrain(x, 0.05, 1); save(); cfgLine(); }
+  else if (cmd == "mirror") { S.mirror = arg == "0" ? 0 : 1; save(); show(); }
   else if (cmd == "auto")   { manual = false; Serial.println(F("# auto")); }
   else if (cmd == "show")   show();
   else if (cmd == "cfg")    cfgLine();
@@ -236,6 +249,7 @@ void setup() {
   EEPROM.get(0, S);
   if (S.magic != MAGIC) { defaults(); save(); }
   servo.attach(PIN_SERVO); servo.write(NEUTRAL);
+  servo2.attach(PIN_SERVO2); servo2.write(NEUTRAL);
   float v[3]; readAll(v); for (uint8_t i = 0; i < 3; i++) filt[i] = v[i];
   Serial.println(F("# haptic_range ready (QuadStretcher-style). rest, then max."));
   show();
