@@ -471,7 +471,7 @@ end
         title(a3,'Peak force vs peak flex  (slope = stiffness)');
         xlabel(a3,'peak |flex change| (V)'); ylabel(a3,'peak FSR (V)');
         a2 = uiaxes(ag); hold(a2,'on'); grid(a2,'on');
-        title(a2,'Compliance = peak flex / peak force'); ylabel(a2,'compliance (flex V per FSR V)');
+        title(a2,'Stiffness = peak force / peak flex'); ylabel(a2,'stiffness (FSR V per flex V)');
         cols = lines(numel(mats)); hl = gobjects(0); hk = gobjects(0);
         summ = {}; means = nan(1, numel(mats)); sds = nan(1, numel(mats));
         xmax = max(G.dflex_max_V) * 1.15;
@@ -488,12 +488,12 @@ end
             scatter(a3, px, py, 50, cols(m,:), 'filled', 'MarkerFaceAlpha', 0.8);
             hk(end+1) = plot(a3, [0 xmax], [0 k*xmax], '-', 'Color', cols(m,:), 'LineWidth', 1.6, ...
                 'DisplayName', sprintf('%s: k = %.0f', mats(m), k)); %#ok<AGROW>
-            % compliance per grasp = peak flex / peak force (inverse slope)
-            c = px ./ max(py, eps);
+            % stiffness per grasp = peak force / peak flex (high = hard, low = soft)
+            c = py ./ max(px, 1e-3);
             bar(a2, m, mean(c), 0.6, 'FaceColor', cols(m,:), 'FaceAlpha', 0.35, 'EdgeColor', cols(m,:));
             errorbar(a2, m, mean(c), std(c), 'k', 'LineWidth', 1.2, 'CapSize', 12);
             scatter(a2, m + 0.12*randn(size(c)), c, 36, cols(m,:), 'filled');
-            summ{end+1} = sprintf(['%s: %d grasps | compliance %.4f +/- %.4f (flex V per FSR V) | stiffness k = %.0f | ' ...
+            summ{end+1} = sprintf(['%s: %d grasps | force/flex %.0f +/- %.0f (FSR V per flex V) | fitted slope k = %.0f | ' ...
                 'peak flex %.3f V, peak FSR %.2f V | flex at ON %.3f +/- %.3f V | baseline flex %.2f V'], ...
                 mats(m), height(r), mean(c), std(c), k, mean(px), mean(py), mean(y), std(y), mean(r.base_flex_V)); %#ok<AGROW>
         end
