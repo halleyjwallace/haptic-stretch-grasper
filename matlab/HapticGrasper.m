@@ -439,8 +439,8 @@ end
         T = tblCal.Data;
         von = T.ON_at(2); if isnan(von), von = 2.0; end
         touch = T.OFF_at(2); if isnan(touch), touch = 0.3; end
-        G = table(strings(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), cell(0,1), ...
-            'VariableNames', {'material','trial','base_flex_V','dflex_at_ON_V','dflex_at_peak_V','peak_FSR_V','curve'});
+        G = table(strings(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), cell(0,1), ...
+            'VariableNames', {'material','trial','base_flex_V','dflex_at_ON_V','dflex_at_peak_V','dflex_max_V','peak_FSR_V','curve'});
         for k = 1:numel(trials)
             d = trials(k).data; f = comb(d(:,8:10)); x = d(:,8);
             on = f > touch; e = diff([0; on; 0]); st = find(e == 1); en = find(e == -1) - 1;
@@ -450,7 +450,8 @@ end
                 seg = st(j):en(j); [pk, ip] = max(f(seg));
                 iOn = find(f(seg) >= von, 1); if isempty(iOn), iOn = ip; end
                 load = seg(1:ip);
-                G(end+1,:) = {trials(k).material, k, base, abs(x(seg(iOn)) - base), abs(x(seg(ip)) - base), pk, ...
+                G(end+1,:) = {trials(k).material, k, base, abs(x(seg(iOn)) - base), abs(x(seg(ip)) - base), ...
+                    max(abs(x(seg) - base)), pk, ...
                     {[abs(x(load) - base), f(load)]}}; %#ok<AGROW>
             end
         end
@@ -461,15 +462,19 @@ end
         G = graspTable();
         if isempty(G), uialert(fig,'No grasps found (the FSR never rose above the touch level).','No grasps'); return; end
         mats = unique(G.material, 'stable');
-        af = uifigure('Name','Material analysis - hard vs soft','Position',[120 90 1100 620]);
-        ag = uigridlayout(af,[2 2]); ag.RowHeight = {'1x',150}; ag.ColumnWidth = {'1.3x','1x'};
+        af = uifigure('Name','Material analysis - hard vs soft','Position',[60 80 1400 640]);
+        ag = uigridlayout(af,[2 3]); ag.RowHeight = {'1x',150}; ag.ColumnWidth = {'1.2x','1x','0.8x'};
         a1 = uiaxes(ag); hold(a1,'on'); grid(a1,'on');
-        title(a1,'Compliance: force vs jaw closing (each line = one grasp)');
+        title(a1,'Force vs jaw closing (each line = one grasp)');
         xlabel(a1,'flex change since touch, |V|  (= how far the jaws closed)'); ylabel(a1,'FSR (V)  (= force)');
+        a3 = uiaxes(ag); hold(a3,'on'); grid(a3,'on');
+        title(a3,'Peak force vs peak flex  (slope = stiffness)');
+        xlabel(a3,'peak |flex change| (V)'); ylabel(a3,'peak FSR (V)');
         a2 = uiaxes(ag); hold(a2,'on'); grid(a2,'on');
-        title(a2,'Flex change when force reaches ON level'); ylabel(a2,'|flex change| (V)');
-        cols = lines(numel(mats)); hl = gobjects(0);
+        title(a2,'Compliance = peak flex / peak force'); ylabel(a2,'compliance (flex V per FSR V)');
+        cols = lines(numel(mats)); hl = gobjects(0); hk = gobjects(0);
         summ = {}; means = nan(1, numel(mats)); sds = nan(1, numel(mats));
+        xmax = max(G.dflex_max_V) * 1.15;
         for m = 1:numel(mats)
             r = G(G.material == mats(m), :);
             for j = 1:height(r)
@@ -477,13 +482,23 @@ end
                 if j == 1, hl(end+1) = h; h.DisplayName = mats(m); end %#ok<AGROW>
             end
             y = r.dflex_at_ON_V; means(m) = mean(y); sds(m) = std(y);
-            bar(a2, m, mean(y), 0.6, 'FaceColor', cols(m,:), 'FaceAlpha', 0.35, 'EdgeColor', cols(m,:));
-            errorbar(a2, m, mean(y), std(y), 'k', 'LineWidth', 1.2, 'CapSize', 12);
-            scatter(a2, m + 0.12*randn(size(y)), y, 36, cols(m,:), 'filled');
-            summ{end+1} = sprintf('%s: %d grasps, flex change at ON %.3f +/- %.3f V, at peak %.3f V, peak FSR %.2f V, baseline flex %.2f V', ...
-                mats(m), height(r), mean(y), std(y), mean(r.dflex_at_peak_V), mean(r.peak_FSR_V), mean(r.base_flex_V)); %#ok<AGROW>
+            % peak force vs peak flex, line through zero: slope k = stiffness (FSR V per flex V)
+            px = r.dflex_max_V; py = r.peak_FSR_V;
+            k = sum(px .* py) / max(sum(px .^ 2), eps);
+            scatter(a3, px, py, 50, cols(m,:), 'filled', 'MarkerFaceAlpha', 0.8);
+            hk(end+1) = plot(a3, [0 xmax], [0 k*xmax], '-', 'Color', cols(m,:), 'LineWidth', 1.6, ...
+                'DisplayName', sprintf('%s: k = %.0f', mats(m), k)); %#ok<AGROW>
+            % compliance per grasp = peak flex / peak force (inverse slope)
+            c = px ./ max(py, eps);
+            bar(a2, m, mean(c), 0.6, 'FaceColor', cols(m,:), 'FaceAlpha', 0.35, 'EdgeColor', cols(m,:));
+            errorbar(a2, m, mean(c), std(c), 'k', 'LineWidth', 1.2, 'CapSize', 12);
+            scatter(a2, m + 0.12*randn(size(c)), c, 36, cols(m,:), 'filled');
+            summ{end+1} = sprintf(['%s: %d grasps | compliance %.4f +/- %.4f (flex V per FSR V) | stiffness k = %.0f | ' ...
+                'peak flex %.3f V, peak FSR %.2f V | flex at ON %.3f +/- %.3f V | baseline flex %.2f V'], ...
+                mats(m), height(r), mean(c), std(c), k, mean(px), mean(py), mean(y), std(y), mean(r.base_flex_V)); %#ok<AGROW>
         end
         legend(a1, hl, 'Location', 'southeast');
+        legend(a3, hk, 'Location', 'southeast'); xlim(a3, [0 xmax]); ylim(a3, [0 5.2]);
         xticks(a2, 1:numel(mats)); xticklabels(a2, mats); xlim(a2, [0.4 numel(mats) + 0.6]);
         % sanity checks
         warn = {};
@@ -494,8 +509,9 @@ end
                 char(9888), strjoin(compose('%.2f', bases), ' vs '));
         end
         if mean(G.peak_FSR_V > 4.6) > 0.5
-            warn{end+1} = sprintf(['%s The FSR hits the top (~4.8 V) on most grasps, so force looks the same for every material. ' ...
-                'Use a smaller FSR resistor (4.7k-10k) or squeeze less.'], char(9888));
+            warn{end+1} = sprintf(['%s Peak force reaches the FSR top (~4.8 V) on most grasps, so peak force is about the same ' ...
+                'for every material and the compliance difference comes from the flex change. That is fine for ' ...
+                'comparing materials - just squeeze to a similar firmness each time.'], char(9432));
         end
         hasHS = any(mats == "Hard") && any(mats == "Soft"); separable = false;
         if hasHS
@@ -515,8 +531,8 @@ end
             verdict = 'Record at least one Soft and one Hard trial to compare.';
         end
         txt = uitextarea(ag, 'Value', [{verdict}; warn(:); summ(:)], 'Editable', 'off', 'FontSize', 13);
-        txt.Layout.Row = 2; txt.Layout.Column = 1;
-        bG = uigridlayout(ag,[2 1]); bG.Layout.Row = 2; bG.Layout.Column = 2;
+        txt.Layout.Row = 2; txt.Layout.Column = [1 2];
+        bG = uigridlayout(ag,[2 1]); bG.Layout.Row = 2; bG.Layout.Column = 3;
         btnUse = uibutton(bG, 'Text', 'Use Soft / Hard as stiffness references', 'FontWeight', 'bold', ...
             'Enable', hasHS, 'ButtonPushedFcn', @(~,~) useRefs(means(mats == "Hard"), means(mats == "Soft")));
         uilabel(bG, 'Text', ['Sets stiffness mode: hard -> ' num2str(spAng.Value) char(176) ', soft -> ' ...
