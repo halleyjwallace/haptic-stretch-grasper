@@ -23,6 +23,9 @@
     mode onoff   FSR voltage above "von" -> servos go to ON angle and stay while pressed;
                  back below "voff" -> neutral (90). Works WITHOUT rest/max calibration.
                  von 1.0 | voff 0.3 | angle 160
+                 fgate 1  -> ALSO require the flex sensor to show the grasper closed:
+                 fxon 0.93 | fxoff 0.96  (volts; closing direction is worked out from the order)
+    cal R0 M0 R1 M1 R2 M2      set rest/max raw ADC directly (flex, fsr1, fsr2) - used by the MATLAB app
 
   COMMANDS  (115200 baud, newline)
     rest | max                 calibrate: hands off  /  squeeze hard 2-3x in 4 s
@@ -47,7 +50,7 @@ const int NEUTRAL = 90, DEG_RANGE = 70;          // QuadStretcher: 90 +/- 70
 const uint8_t NB = 5;
 const float HYST = 3.0;                           // % margin before leaving a band
 const float SLEW = 6.0;                           // max servo change per 20 ms step (300 deg/s)
-const uint16_t MAGIC = 0x4A56;
+const uint16_t MAGIC = 0x4A57;
 
 struct Settings {
   uint16_t magic;
@@ -61,6 +64,8 @@ struct Settings {
   uint8_t mirror;                                 // 1: servo 2 = 180 - servo 1
   float von, voff;                                // on/off mode thresholds, volts
   uint8_t onAngle;
+  uint8_t fgate;                                  // 1: flex must also show "closed"
+  float fxon, fxoff;                              // flex thresholds, volts
 };
 Settings S;
 
@@ -98,6 +103,7 @@ void defaults() {
   S.need = 0; S.mode = 2; S.src = 0;               // default: on/off (no calibration needed)
   S.gain = 1.0; S.dead = 5; S.smooth = 0.3; S.mirror = 1;
   S.von = 1.0; S.voff = 0.3; S.onAngle = 160;
+  S.fgate = 0; S.fxon = 0.93; S.fxoff = 0.96;
 }
 void save() { EEPROM.put(0, S); }
 
@@ -114,7 +120,10 @@ void cfgLine() {
   Serial.print(','); Serial.print((int)round(S.smooth * 100));
   Serial.print(','); Serial.print((int)round(S.von * 100));
   Serial.print(','); Serial.print((int)round(S.voff * 100));
-  Serial.print(','); Serial.println(S.onAngle);
+  Serial.print(','); Serial.print(S.onAngle);
+  Serial.print(','); Serial.print(S.fgate);
+  Serial.print(','); Serial.print((int)round(S.fxon * 1000));
+  Serial.print(','); Serial.println((int)round(S.fxoff * 1000));
 }
 
 void show() {
@@ -129,6 +138,8 @@ void show() {
   Serial.print(F("#  mode=")); Serial.print(S.mode == 2 ? F("onoff") : (S.mode == 1 ? F("bands") : F("prop")));
   Serial.print(F("  von=")); Serial.print(S.von, 2); Serial.print(F("V voff=")); Serial.print(S.voff, 2);
   Serial.print(F("V angle=")); Serial.print(S.onAngle);
+  Serial.print(F(" fgate=")); Serial.print(S.fgate); Serial.print(F(" fxon=")); Serial.print(S.fxon, 3);
+  Serial.print(F(" fxoff=")); Serial.print(S.fxoff, 3);
   Serial.print(F("  src=")); Serial.print(S.src ? F("bend") : F("force"));
   Serial.print(F("  need=")); Serial.print(S.need);
   Serial.print(F("  gain=")); Serial.print(S.gain, 2);
@@ -235,6 +246,10 @@ void handleSerial() {
   else if (cmd == "von")    { S.von = constrain(x, 0.05, 4.9); if (S.voff >= S.von) S.voff = S.von / 2; save(); cfgLine(); }
   else if (cmd == "voff")   { S.voff = constrain(x, 0.0, S.von - 0.05); save(); cfgLine(); }
   else if (cmd == "angle")  { S.onAngle = constrain((int)x, 20, 160); save(); cfgLine(); }
+  else if (cmd == "fgate")  { S.fgate = x > 0.5; save(); cfgLine(); }
+  else if (cmd == "fxon")   { S.fxon = constrain(x, 0, 5); save(); cfgLine(); }
+  else if (cmd == "fxoff")  { S.fxoff = constrain(x, 0, 5); save(); cfgLine(); }
+  else if (cmd == "cal")    { cmdCal(arg); }
   else if (cmd == "src")    { S.src = arg == "bend" ? 1 : 0; save(); cfgLine(); }
   else if (cmd == "need")   { S.need = arg == "both" ? 1 : (arg == "1" ? 2 : (arg == "2" ? 3 : 0)); save(); cfgLine(); }
   else if (cmd == "gain")   { S.gain = constrain(x, -1, 1); save(); cfgLine(); }
@@ -247,6 +262,19 @@ void handleSerial() {
   else if (cmd == "stream") streaming = !streaming;
   else if (cmd == "reset")  { defaults(); save(); show(); }
   else Serial.println(F("# rest|max|mode prop|bands|src force|bend|need any|both|1|2|gain|dead|smooth|band|show"));
+}
+
+void cmdCal(String a) {
+  float v[6]; uint8_t k = 0;
+  a.trim();
+  while (a.length() && k < 6) {
+    int p = a.indexOf(' ');
+    v[k++] = (p < 0 ? a : a.substring(0, p)).toFloat();
+    a = p < 0 ? "" : a.substring(p + 1); a.trim();
+  }
+  if (k < 6) { Serial.println(F("# usage: cal R0 M0 R1 M1 R2 M2")); return; }
+  for (uint8_t i = 0; i < 3; i++) { S.rest[i] = v[2*i]; S.maxv[i] = v[2*i + 1]; }
+  save(); Serial.println(F("# CAL saved")); cfgLine();
 }
 
 int8_t findBand(float v) {
@@ -310,8 +338,11 @@ void loop() {
         case 3:  vv = volts[2]; break;
         default: vv = max(volts[1], volts[2]);
       }
-      if (band < 0 && vv >= S.von) band = 0;
-      else if (band >= 0 && vv <= S.voff) band = -1;
+      bool closing = S.fxon < S.fxoff;               // flex voltage falls as the grasper closes
+      bool flexClosed = closing ? volts[0] <= S.fxon  : volts[0] >= S.fxon;
+      bool flexOpen   = closing ? volts[0] >= S.fxoff : volts[0] <= S.fxoff;
+      if (band < 0 && vv >= S.von && (!S.fgate || flexClosed)) band = 0;
+      else if (band >= 0 && (vv <= S.voff || (S.fgate && flexOpen))) band = -1;
       writeServo(band >= 0 ? S.onAngle : NEUTRAL);
     }
   }
