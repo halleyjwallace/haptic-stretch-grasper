@@ -14,7 +14,8 @@ SKETCH = fullfile(appDir, '..', 'arduino', 'haptic_range');
 WIN = 375;                                   % 15 s at 25 Hz
 CAP_N = 38;                                  % ~1.5 s of samples per calibration capture
 NEED_ITEMS = {'Either FSR','Both FSRs','FSR 1 only','FSR 2 only'};
-MODE_ITEMS = {'On/off: move while grasping','Proportional: stretch grows with force'};
+MODE_ITEMS = {'On/off: move while grasping','Proportional: stretch grows with force', ...
+              'Stiffness: hard = more stretch, soft = less'};
 MATERIALS  = {'Soft','Medium','Hard','Other'};
 GREEN = [0.1 0.55 0.2]; RED = [0.8 0.1 0.1]; GREY = [0.4 0.4 0.4]; ORANGE = [0.85 0.5 0];
 C1 = [0 0.45 0.74]; C2 = [0.47 0.67 0.19]; CX = [0.45 0.45 0.45]; CA = [0.85 0.33 0.1];
@@ -64,20 +65,26 @@ at(uilabel(L,'Text',''),11,[1 2]);
 at(uilabel(L,'Text','2. MOTOR','FontWeight','bold','FontSize',14),12,[1 2]);
 at(uilabel(L,'Text','Mode'),13,1);
 ddMode = uidropdown(L,'Items',MODE_ITEMS,'ValueChangedFcn',@(~,~) onSend()); at(ddMode,13,2);
-at(uilabel(L,'Text','Stretch angle (ON)'),14,1);
-spAng = uispinner(L,'Limits',[20 160],'Value',160,'Step',5,'ValueDisplayFormat',['%.0f' char(176)], ...
-    'ValueChangedFcn',@(~,~) onSend()); at(spAng,14,2);
+at(uilabel(L,'Text','Stretch angle  ON/hard | soft'),14,1);
+angG = uigridlayout(L,[1 2]); angG.Padding = [0 0 0 0]; at(angG,14,2);
+spAng = uispinner(angG,'Limits',[20 160],'Value',160,'Step',5,'ValueDisplayFormat',['%.0f' char(176)], ...
+    'ValueChangedFcn',@(~,~) onSend(),'Tooltip','angle when ON (or for a HARD object)');
+spSoft = uispinner(angG,'Limits',[20 160],'Value',110,'Step',5,'ValueDisplayFormat',['%.0f' char(176)], ...
+    'ValueChangedFcn',@(~,~) onSend(),'Tooltip','angle for a SOFT object (stiffness mode)');
+refHard = 0.02; refSoft = 0.10;          % stiffness mode: flex change (V) for hard / soft
 at(uibutton(L,'Text','Test motor (sweep)','ButtonPushedFcn',@onTestMotor),15,1);
 at(uibutton(L,'Text','Send settings','FontWeight','bold','ButtonPushedFcn',@(~,~) onSend()),15,2);
 
 % 3. material test
 at(uilabel(L,'Text',''),16,[1 2]);
 at(uilabel(L,'Text','3. MATERIAL TEST','FontWeight','bold','FontSize',14),17,[1 2]);
-mG = uigridlayout(L,[3 2]); mG.Padding = [0 0 0 0]; mG.RowHeight = {30,36,'fit'}; at(mG,18,[1 2]);
+mG = uigridlayout(L,[4 2]); mG.Padding = [0 0 0 0]; mG.RowHeight = {30,36,30,'fit'}; at(mG,18,[1 2]);
 ddMat = uidropdown(mG,'Items',MATERIALS);
 uibutton(mG,'Text','Save results (CSV)','ButtonPushedFcn',@onSave);
 btnRec = uibutton(mG,'Text',[char(9679) ' Record grasp'],'FontSize',15,'FontWeight','bold','ButtonPushedFcn',@onRecord);
 btnRec.Layout.Column = [1 2];
+uibutton(mG,'Text','Analyze: hard vs soft','FontWeight','bold','ButtonPushedFcn',@(~,~) showAnalysis());
+uibutton(mG,'Text','Load saved trials...','ButtonPushedFcn',@onLoadTrials);
 lblRec = uilabel(mG,'Text',['Click Record, grasp the object, release, click Stop. ' ...
     'Repeat 3-5 times per material.'],'WordWrap','on','FontColor',GREY,'VerticalAlignment','top');
 lblRec.Layout.Column = [1 2];
@@ -103,6 +110,9 @@ tblRes = uitable(R,'Data',res,'RowName',{});
 
 drawThresholds();
 if mode == "selftest", selfTest(); end
+if mode == "analyzefile"                     % HapticGrasper('analyzefile', 'path/to/x_raw.csv')
+    loadTrialsFile(outDir); showAnalysis();
+end
 
 % ================================================================== upload
     function onUpload(~,~)
@@ -190,6 +200,8 @@ if mode == "selftest", selfTest(); end
     function handleLine(s)
         if startsWith(s, "CFG,")
             applyCfg(str2double(split(extractAfter(s, "CFG,"), ",")));
+        elseif startsWith(s, "# GRASP")
+            status(GREEN, "Last grasp: " + extractAfter(s, "# GRASP "));
         elseif ~startsWith(s, "#")
             v = str2double(split(s, ","));
             if numel(v) == 10 && all(~isnan(v))
@@ -204,9 +216,11 @@ if mode == "selftest", selfTest(); end
 
     function applyCfg(v)
         % need,(lo,hi,ang)x5,cal x3,mode,src,gain*100,dead,smooth*100,von*100,voff*100,onAngle,fgate,fxon*1000,fxoff*1000
-        if numel(v) ~= 30, return; end
+        if numel(v) ~= 33, return; end
         ddNeed.Value = NEED_ITEMS{v(1) + 1};
-        ddMode.Value = MODE_ITEMS{1 + (v(20) == 0)};
+        mmap = [2 1 1 3];                        % firmware mode 0 prop,1 bands,2 onoff,3 stiff -> item
+        ddMode.Value = MODE_ITEMS{mmap(v(20) + 1)};
+        refHard = v(31) / 1000; refSoft = v(32) / 1000; spSoft.Value = v(33);
         spAng.Value = v(27);
         cbGate.Value = v(28) == 1;
         T = tblCal.Data;
@@ -287,7 +301,10 @@ if mode == "selftest", selfTest(); end
         T = tblCal.Data;
         needs = ["any","both","1","2"];
         sendCmd("need " + needs(strcmp(NEED_ITEMS, ddNeed.Value)));
-        if strcmp(ddMode.Value, MODE_ITEMS{1}), sendCmd("mode onoff"); else, sendCmd("mode prop"); end
+        modes = ["onoff","prop","stiff"];
+        sendCmd("mode " + modes(strcmp(MODE_ITEMS, ddMode.Value)));
+        sendCmd(sprintf("amin %d", round(spSoft.Value)));
+        sendCmd(sprintf("href %.3f", refHard)); sendCmd(sprintf("sref %.3f", refSoft));
         sendCmd(sprintf("angle %d", round(spAng.Value)));
         sendCmd(sprintf("gain %.2f", (spAng.Value - 90) / 70));
         sendCmd("dead 5");
@@ -395,6 +412,123 @@ if mode == "selftest", selfTest(); end
         [~, base] = fileparts(f);
         writetable(raw, fullfile(p, [base '_raw.csv']));
         lblRec.Text = sprintf('%s Saved %s and %s_raw.csv', char(10003), f, base);
+    end
+
+% ================================================================== analysis
+    function onLoadTrials(~,~)
+        [f, p] = uigetfile('*_raw.csv','Load the _raw.csv saved by this app'); figure(fig);
+        if isequal(f, 0), return; end
+        loadTrialsFile(fullfile(p, f));
+    end
+
+    function loadTrialsFile(fp)
+        [~, f] = fileparts(fp);
+        T = readtable(fp, 'TextType', 'string');
+        for k = unique(T.trial)'
+            r = T(T.trial == k, :); n = height(r);
+            d = zeros(n, 10);
+            d(:,1) = r.time_s * 1000; d(:,6) = r.motor_on; d(:,7) = r.servo_deg;
+            d(:,8) = r.flex_V; d(:,9) = r.fsr1_V; d(:,10) = r.fsr2_V;
+            addTrial(r.material(1), d);
+        end
+        lblRec.Text = sprintf('%s Loaded %d trials from %s. Click Analyze.', char(10003), numel(unique(T.trial)), f);
+    end
+
+    function G = graspTable()
+        % split every trial into separate grasps and measure each one from its OWN start
+        T = tblCal.Data;
+        von = T.ON_at(2); if isnan(von), von = 2.0; end
+        touch = T.OFF_at(2); if isnan(touch), touch = 0.3; end
+        G = table(strings(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), zeros(0,1), cell(0,1), ...
+            'VariableNames', {'material','trial','base_flex_V','dflex_at_ON_V','dflex_at_peak_V','peak_FSR_V','curve'});
+        for k = 1:numel(trials)
+            d = trials(k).data; f = comb(d(:,8:10)); x = d(:,8);
+            on = f > touch; e = diff([0; on; 0]); st = find(e == 1); en = find(e == -1) - 1;
+            for j = 1:numel(st)
+                if en(j) - st(j) < 5, continue; end
+                pre = x(max(1, st(j)-10):st(j)); base = median(pre);
+                seg = st(j):en(j); [pk, ip] = max(f(seg));
+                iOn = find(f(seg) >= von, 1); if isempty(iOn), iOn = ip; end
+                load = seg(1:ip);
+                G(end+1,:) = {trials(k).material, k, base, abs(x(seg(iOn)) - base), abs(x(seg(ip)) - base), pk, ...
+                    {[abs(x(load) - base), f(load)]}}; %#ok<AGROW>
+            end
+        end
+    end
+
+    function showAnalysis()
+        if isempty(trials), uialert(fig,'Record or load trials first.','No data'); return; end
+        G = graspTable();
+        if isempty(G), uialert(fig,'No grasps found (the FSR never rose above the touch level).','No grasps'); return; end
+        mats = unique(G.material, 'stable');
+        af = uifigure('Name','Material analysis - hard vs soft','Position',[120 90 1100 620]);
+        ag = uigridlayout(af,[2 2]); ag.RowHeight = {'1x',150}; ag.ColumnWidth = {'1.3x','1x'};
+        a1 = uiaxes(ag); hold(a1,'on'); grid(a1,'on');
+        title(a1,'Compliance: force vs jaw closing (each line = one grasp)');
+        xlabel(a1,'flex change since touch, |V|  (= how far the jaws closed)'); ylabel(a1,'FSR (V)  (= force)');
+        a2 = uiaxes(ag); hold(a2,'on'); grid(a2,'on');
+        title(a2,'Flex change when force reaches ON level'); ylabel(a2,'|flex change| (V)');
+        cols = lines(numel(mats)); hl = gobjects(0);
+        summ = {}; means = nan(1, numel(mats)); sds = nan(1, numel(mats));
+        for m = 1:numel(mats)
+            r = G(G.material == mats(m), :);
+            for j = 1:height(r)
+                c = r.curve{j}; h = plot(a1, c(:,1), c(:,2), '-', 'Color', cols(m,:), 'LineWidth', 1.3);
+                if j == 1, hl(end+1) = h; h.DisplayName = mats(m); end %#ok<AGROW>
+            end
+            y = r.dflex_at_ON_V; means(m) = mean(y); sds(m) = std(y);
+            bar(a2, m, mean(y), 0.6, 'FaceColor', cols(m,:), 'FaceAlpha', 0.35, 'EdgeColor', cols(m,:));
+            errorbar(a2, m, mean(y), std(y), 'k', 'LineWidth', 1.2, 'CapSize', 12);
+            scatter(a2, m + 0.12*randn(size(y)), y, 36, cols(m,:), 'filled');
+            summ{end+1} = sprintf('%s: %d grasps, flex change at ON %.3f +/- %.3f V, at peak %.3f V, peak FSR %.2f V, baseline flex %.2f V', ...
+                mats(m), height(r), mean(y), std(y), mean(r.dflex_at_peak_V), mean(r.peak_FSR_V), mean(r.base_flex_V)); %#ok<AGROW>
+        end
+        legend(a1, hl, 'Location', 'southeast');
+        xticks(a2, 1:numel(mats)); xticklabels(a2, mats); xlim(a2, [0.4 numel(mats) + 0.6]);
+        % sanity checks
+        warn = {};
+        bases = arrayfun(@(m) mean(G.base_flex_V(G.material == m)), mats);
+        if max(bases) - min(bases) > 0.2
+            warn{end+1} = sprintf(['%s Flex baseline differs between materials (%s V): the flex sensor moved or was re-connected ' ...
+                'between trials, so these are NOT comparable. Re-record all materials in one session without touching the sensor.'], ...
+                char(9888), strjoin(compose('%.2f', bases), ' vs '));
+        end
+        if mean(G.peak_FSR_V > 4.6) > 0.5
+            warn{end+1} = sprintf(['%s The FSR hits the top (~4.8 V) on most grasps, so force looks the same for every material. ' ...
+                'Use a smaller FSR resistor (4.7k-10k) or squeeze less.'], char(9888));
+        end
+        hasHS = any(mats == "Hard") && any(mats == "Soft"); separable = false;
+        if hasHS
+            h = means(mats == "Hard"); s0 = means(mats == "Soft");
+            gap = max(sds(mats == "Hard"), sds(mats == "Soft"));
+            separable = (s0 - h) > gap;
+            if separable
+                verdict = sprintf('%s Soft closes clearly more than Hard (%.3f vs %.3f V, spread %.3f): the sensors CAN tell them apart.', ...
+                    char(10003), s0, h, gap);
+            elseif s0 > h
+                verdict = sprintf(['%s Soft closes a little more than Hard (%.3f vs %.3f V) but the grasps overlap ' ...
+                    '(spread %.3f V): NOT reliably separable yet.'], char(10007), s0, h, gap);
+            else
+                verdict = sprintf('%s Hard closed as much as or more than Soft (%.3f vs %.3f V): not separable yet.', char(10007), h, s0);
+            end
+        else
+            verdict = 'Record at least one Soft and one Hard trial to compare.';
+        end
+        txt = uitextarea(ag, 'Value', [{verdict}; warn(:); summ(:)], 'Editable', 'off', 'FontSize', 13);
+        txt.Layout.Row = 2; txt.Layout.Column = 1;
+        bG = uigridlayout(ag,[2 1]); bG.Layout.Row = 2; bG.Layout.Column = 2;
+        btnUse = uibutton(bG, 'Text', 'Use Soft / Hard as stiffness references', 'FontWeight', 'bold', ...
+            'Enable', hasHS, 'ButtonPushedFcn', @(~,~) useRefs(means(mats == "Hard"), means(mats == "Soft")));
+        uilabel(bG, 'Text', ['Sets stiffness mode: hard -> ' num2str(spAng.Value) char(176) ', soft -> ' ...
+            num2str(spSoft.Value) char(176) '.'], 'WordWrap', 'on', 'FontColor', GREY);
+        if hasHS && ~separable, btnUse.Enable = 'off'; btnUse.Tooltip = 'Hard and Soft overlap - fix the hardware and re-record first'; end
+    end
+
+    function useRefs(h, s0)
+        refHard = h; refSoft = s0;
+        ddMode.Value = MODE_ITEMS{3};
+        onSend();
+        status(GREEN, sprintf('%s Stiffness references set: hard %.3f V, soft %.3f V', char(10003), h, s0));
     end
 
 % ================================================================== helpers
