@@ -7,7 +7,8 @@ gives skin-stretch feedback using the QuadStretcher stretch law
 ```
 arduino/haptic_range/haptic_range.ino   Arduino code (upload this)
 arduino/board_check/board_check.ino     hardware test while building (Serial Monitor)
-matlab/HapticGrasper.m                  MATLAB app (one screen)
+matlab/GraspApp.m                       MATLAB virtual environment: teach soft/hard, live data, blind test
+matlab/HapticGrasper.m                  older MATLAB app with calibration and analysis
 cad/                                    Fusion 360 (.f3d) and 3D-print (.stl) files: rack, spur gear,
                                         tactor, servo frame, extension piece
 ```

@@ -25,10 +25,12 @@
                  von 1.0 | voff 0.3 | angle 160
                  fgate 1  -> ALSO require the flex sensor to show the grasper closed:
                  fxon 0.93 | fxoff 0.96  (volts; closing direction is worked out from the order)
-    mode stiff   stiffness haptics: when the FSR first touches (above voff) the flex value is stored;
-                 when the FSR reaches von, the flex change since touch decides the angle:
-                 small change (hard object) -> "angle" (max stretch), large change (soft) -> "amin".
-                 href 0.02 | sref 0.10 (flex change in V for hard / soft) | amin 110
+    mode off     haptics OFF: servos stay at 90, sensors still stream (baseline test)
+    mode stiff   COMPLIANCE haptics. The FSR only says "touching". The size of the stretch comes
+                 from the flex sensor: dR% = change in flex RESISTANCE while touching.
+                   dR% <= href (hard object) -> hdeg degrees;  dR% >= sref (soft) -> sdeg degrees
+                 base touch | base open  : measure dR% from first touch, or from fopen (jaws open)
+                 href 2 | sref 8 (percent) | hdeg 5 | sdeg 30 | touch 0.15 (V) | slew 120 (deg/s)
     cal R0 M0 R1 M1 R2 M2      set rest/max raw ADC directly (flex, fsr1, fsr2) - used by the MATLAB app
 
   COMMANDS  (115200 baud, newline)
@@ -43,7 +45,7 @@
     auto                       leave manual mode
     show | cfg | stream | reset
 
-  DATA (25 Hz):  ms,bend%,fsr1%,fsr2%,used%,band,angle,flexV,fsr1V,fsr2V
+  DATA (25 Hz):  ms,bend%,fsr1%,fsr2%,used%,band,angle,flexV,fsr1V,fsr2V,dR%   ("raw 1" adds unfiltered flexV,fsr1V,fsr2V)
 */
 
 #include <Servo.h>
@@ -53,8 +55,7 @@ const uint8_t PIN_FLEX = A1, PIN_FSR1 = A0, PIN_FSR2 = A2, PIN_SERVO = 5, PIN_SE
 const int NEUTRAL = 90, DEG_RANGE = 70;          // QuadStretcher: 90 +/- 70
 const uint8_t NB = 5;
 const float HYST = 3.0;                           // % margin before leaving a band
-const float SLEW = 6.0;                           // max servo change per 20 ms step (300 deg/s)
-const uint16_t MAGIC = 0x4A58;
+const uint16_t MAGIC = 0x4A59;
 
 struct Settings {
   uint16_t magic;
@@ -70,13 +71,17 @@ struct Settings {
   uint8_t onAngle;
   uint8_t fgate;                                  // 1: flex must also show "closed"
   float fxon, fxoff;                              // flex thresholds, volts
-  float href, sref;                               // stiffness mode: flex change (V) of hard / soft object
-  uint8_t amin;                                   // stiffness mode: angle for soft objects
+  float href, sref;                               // compliance mode: flex resistance change (%) hard / soft
+  uint8_t hdeg, sdeg;                             // compliance mode: stretch (deg from 90) hard / soft
+  float slew, touch, fopen;                       // servo speed deg/s; FSR touch level V; flex V with jaws open
+  uint8_t base;                                   // 0 = measure from touch, 1 = from fopen
 };
 Settings S;
 
 Servo servo, servo2;
-bool streaming = true, manual = false;
+bool streaming = true, manual = false, rawOn = false;   // rawOn: also send unfiltered volts
+bool contact = false;                             // FSR says something is touched
+float r0 = 1, dR = 0, peakR = 0;                  // flex resistance reference, change %, peak in this grasp
 float angleF = NEUTRAL;                           // smoothed command
 int angle = NEUTRAL;
 int8_t band = -1;
@@ -106,11 +111,12 @@ void defaults() {
   S.lo[0] = 10; S.hi[0] = 35;  S.ang[0] = 110;
   S.lo[1] = 35; S.hi[1] = 65;  S.ang[1] = 130;
   S.lo[2] = 65; S.hi[2] = 100; S.ang[2] = 160;
-  S.need = 0; S.mode = 2; S.src = 0;               // default: on/off (no calibration needed)
+  S.need = 0; S.mode = 4; S.src = 0;               // default: haptics off
   S.gain = 1.0; S.dead = 5; S.smooth = 0.3; S.mirror = 1;
   S.von = 1.0; S.voff = 0.3; S.onAngle = 160;
   S.fgate = 0; S.fxon = 0.93; S.fxoff = 0.96;
-  S.href = 0.02; S.sref = 0.10; S.amin = 110;
+  S.href = 2; S.sref = 8; S.hdeg = 5; S.sdeg = 30;
+  S.slew = 120; S.touch = 0.15; S.fopen = 1.0; S.base = 0;
 }
 void save() { EEPROM.put(0, S); }
 
@@ -131,9 +137,11 @@ void cfgLine() {
   Serial.print(','); Serial.print(S.fgate);
   Serial.print(','); Serial.print((int)round(S.fxon * 1000));
   Serial.print(','); Serial.print((int)round(S.fxoff * 1000));
-  Serial.print(','); Serial.print((int)round(S.href * 1000));
-  Serial.print(','); Serial.print((int)round(S.sref * 1000));
-  Serial.print(','); Serial.println(S.amin);
+  Serial.print(','); Serial.print((int)round(S.href * 10));
+  Serial.print(','); Serial.print((int)round(S.sref * 10));
+  Serial.print(','); Serial.print(S.hdeg); Serial.print(','); Serial.print(S.sdeg);
+  Serial.print(','); Serial.print((int)S.slew); Serial.print(','); Serial.print((int)round(S.touch * 100));
+  Serial.print(','); Serial.print(S.base); Serial.print(','); Serial.println((int)round(S.fopen * 1000));
 }
 
 void show() {
@@ -145,9 +153,9 @@ void show() {
     if (!calibrated(i)) Serial.print(F("  <-- NOT CALIBRATED"));
     Serial.println();
   }
-  Serial.print(F("#  mode=")); Serial.print(S.mode == 3 ? F("stiff") : (S.mode == 2 ? F("onoff") : (S.mode == 1 ? F("bands") : F("prop"))));
+  Serial.print(F("#  mode=")); Serial.print(S.mode == 4 ? F("off") : S.mode == 3 ? F("stiff") : (S.mode == 2 ? F("onoff") : (S.mode == 1 ? F("bands") : F("prop"))));
   Serial.print(F("  href=")); Serial.print(S.href, 3); Serial.print(F(" sref=")); Serial.print(S.sref, 3);
-  Serial.print(F(" amin=")); Serial.print(S.amin);
+  Serial.print(F(" hdeg=")); Serial.print(S.hdeg); Serial.print(F(" sdeg=")); Serial.print(S.sdeg);
   Serial.print(F("  von=")); Serial.print(S.von, 2); Serial.print(F("V voff=")); Serial.print(S.voff, 2);
   Serial.print(F("V angle=")); Serial.print(S.onAngle);
   Serial.print(F(" fgate=")); Serial.print(S.fgate); Serial.print(F(" fxon=")); Serial.print(S.fxon, 3);
@@ -166,10 +174,32 @@ void show() {
   cfgLine();
 }
 
+// ------------------------------------------------------------------ compliance
+float relR(float v) { v = constrain(v, 0.02, 4.98); return (5.0 - v) / v; }   // flex R / divider R
+
+// runs in EVERY mode, so baseline (haptics off) grasps are measured the same way
+void updateGrasp(float fsrV, float flexV) {
+  if (!contact && fsrV >= S.touch) { contact = true; peakR = 0; r0 = relR(S.base ? S.fopen : flexV); }
+  else if (contact && fsrV < S.touch * 0.5) {
+    contact = false;
+    Serial.print(F("# GRASP peak flex change ")); Serial.print(peakR, 1); Serial.println(F(" %"));
+  }
+  dR = contact ? fabs(relR(flexV) / r0 - 1) * 100.0 : 0;
+  if (dR > peakR) peakR = dR;
+}
+
+// soft (large dR) -> sdeg, hard (small dR) -> hdeg
+float stretchDeg() {
+  if (!contact || S.sref - S.href < 0.1) return 0;
+  float m = constrain((dR - S.href) / (S.sref - S.href), 0.0, 1.0);
+  return S.hdeg + m * ((float)S.sdeg - S.hdeg);
+}
+
 // ------------------------------------------------------------------ servo
 void writeServo(float target) {
   target = constrain(target, 20, 160);
-  angleF += constrain(target - angleF, -SLEW, SLEW);      // slew limit
+  float st = S.slew * 0.02;                       // 20 ms step
+  angleF += constrain(target - angleF, -st, st);      // slew limit
   int a = (int)round(angleF);
   if (abs(a - angle) >= 1) {
     if (!servo.attached()) servo.attach(PIN_SERVO);
@@ -254,10 +284,15 @@ void handleSerial() {
   if      (cmd == "rest")   doRest();
   else if (cmd == "max")    doMax();
   else if (cmd == "band")   cmdBand(arg);
-  else if (cmd == "mode")   { S.mode = arg == "bands" ? 1 : (arg == "onoff" ? 2 : (arg == "stiff" ? 3 : 0)); save(); cfgLine(); }
-  else if (cmd == "href")   { S.href = constrain(x, 0, 5); save(); cfgLine(); }
-  else if (cmd == "sref")   { S.sref = constrain(x, 0, 5); save(); cfgLine(); }
-  else if (cmd == "amin")   { S.amin = constrain((int)x, 20, 160); save(); cfgLine(); }
+  else if (cmd == "mode")   { S.mode = arg == "bands" ? 1 : (arg == "onoff" ? 2 : (arg == "stiff" ? 3 : (arg == "off" ? 4 : 0))); save(); cfgLine(); }
+  else if (cmd == "href")   { S.href = constrain(x, 0, 300); save(); cfgLine(); }
+  else if (cmd == "sref")   { S.sref = constrain(x, 0, 300); save(); cfgLine(); }
+  else if (cmd == "hdeg")   { S.hdeg = constrain((int)x, 0, 70); save(); cfgLine(); }
+  else if (cmd == "sdeg")   { S.sdeg = constrain((int)x, 0, 70); save(); cfgLine(); }
+  else if (cmd == "slew")   { S.slew = constrain(x, 20, 300); save(); cfgLine(); }
+  else if (cmd == "touch")  { S.touch = constrain(x, 0.05, 2); save(); cfgLine(); }
+  else if (cmd == "fopen")  { S.fopen = constrain(x, 0.05, 4.95); save(); cfgLine(); }
+  else if (cmd == "base")   { S.base = arg == "open" ? 1 : 0; save(); cfgLine(); }
   else if (cmd == "von")    { S.von = constrain(x, 0.05, 4.9); if (S.voff >= S.von) S.voff = S.von / 2; save(); cfgLine(); }
   else if (cmd == "voff")   { S.voff = constrain(x, 0.0, S.von - 0.05); save(); cfgLine(); }
   else if (cmd == "angle")  { S.onAngle = constrain((int)x, 20, 160); save(); cfgLine(); }
@@ -275,6 +310,7 @@ void handleSerial() {
   else if (cmd == "show")   show();
   else if (cmd == "cfg")    cfgLine();
   else if (cmd == "stream") streaming = !streaming;
+  else if (cmd == "raw")    rawOn = x > 0.5;
   else if (cmd == "reset")  { defaults(); save(); show(); }
   else Serial.println(F("# rest|max|mode prop|bands|src force|bend|need any|both|1|2|gain|dead|smooth|band|show"));
 }
@@ -335,6 +371,15 @@ void loop() {
   }
   float used = S.src ? bend : force;
 
+  float vv;
+  switch (S.need) {
+    case 1:  vv = min(volts[1], volts[2]); break;
+    case 2:  vv = volts[1]; break;
+    case 3:  vv = volts[2]; break;
+    default: vv = max(volts[1], volts[2]);
+  }
+  updateGrasp(vv, volts[0]);
+
   if (!manual) {
     if (S.mode == 0) {
       // QuadStretcher AllTactorStretch with a rest deadband
@@ -344,40 +389,19 @@ void loop() {
     } else if (S.mode == 1) {
       band = findBand(used);
       writeServo(band >= 0 ? S.ang[band] : NEUTRAL);
-    } else {
-      // on/off on raw FSR volts: ON above von, stays ON until below voff
-      static bool contact = false;
-      static float flex0 = 0, stiffAngle = NEUTRAL;
-      float vv;
-      switch (S.need) {
-        case 1:  vv = min(volts[1], volts[2]); break;
-        case 2:  vv = volts[1]; break;
-        case 3:  vv = volts[2]; break;
-        default: vv = max(volts[1], volts[2]);
-      }
+    } else if (S.mode == 2) {
       bool closing = S.fxon < S.fxoff;               // flex voltage falls as the grasper closes
       bool flexClosed = closing ? volts[0] <= S.fxon  : volts[0] >= S.fxon;
       bool flexOpen   = closing ? volts[0] >= S.fxoff : volts[0] <= S.fxoff;
-      if (S.mode == 3) {
-        // stiffness: flex change between first touch and reaching von
-        if (!contact && vv > S.voff) { contact = true; flex0 = volts[0]; }
-        if (contact && band < 0 && vv >= S.von) {
-          float dfx = fabs(volts[0] - flex0);
-          float span = S.sref - S.href;
-          float hard = fabs(span) < 1e-4 ? 1 : constrain((S.sref - dfx) / span, 0.0, 1.0);   // 1 = hard, 0 = soft
-          stiffAngle = S.amin + hard * (S.onAngle - S.amin);
-          band = 0;
-          Serial.print(F("# GRASP dflex=")); Serial.print(dfx, 3);
-          Serial.print(F(" hard=")); Serial.print(hard, 2);
-          Serial.print(F(" angle=")); Serial.println((int)stiffAngle);
-        }
-        if (vv <= S.voff) { contact = false; band = -1; }
-        writeServo(band >= 0 ? stiffAngle : NEUTRAL);
-      } else {
-        if (band < 0 && vv >= S.von && (!S.fgate || flexClosed)) band = 0;
-        else if (band >= 0 && (vv <= S.voff || (S.fgate && flexOpen))) band = -1;
-        writeServo(band >= 0 ? S.onAngle : NEUTRAL);
-      }
+      if (band < 0 && vv >= S.von && (!S.fgate || flexClosed)) band = 0;
+      else if (band >= 0 && (vv <= S.voff || (S.fgate && flexOpen))) band = -1;
+      writeServo(band >= 0 ? S.onAngle : NEUTRAL);
+    } else if (S.mode == 3) {
+      band = contact ? 0 : -1;
+      writeServo(NEUTRAL + stretchDeg());
+    } else {
+      band = -1;
+      writeServo(NEUTRAL);
     }
   }
   digitalWrite(PIN_LED, abs(angle - NEUTRAL) > 2);
@@ -392,6 +416,9 @@ void loop() {
     Serial.print(angle);      Serial.print(',');
     Serial.print(volts[0], 3); Serial.print(',');
     Serial.print(volts[1], 3); Serial.print(',');
-    Serial.println(volts[2], 3);
+    Serial.print(volts[2], 3); Serial.print(',');
+    Serial.print(dR, 2);
+    if (rawOn) for (uint8_t i = 0; i < 3; i++) { Serial.print(','); Serial.print(v[i] * 5.0 / 1023.0, 3); }
+    Serial.println();
   }
 }
